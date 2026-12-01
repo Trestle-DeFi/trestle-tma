@@ -18,3 +18,7 @@ docs/
 .env
 .env.*
 !.env.example
+
+# The keeper writes its in-flight bridge state next to the scripts. It is
+# runtime state, never source.
+contracts/.superbridge-keeper-state.json
