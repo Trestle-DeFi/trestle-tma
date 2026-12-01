@@ -62,9 +62,22 @@ import {
 
 const API_BASE = "https://api.superbridge.app";
 
+/// Waits until the settler can see a registration. The public RPC may lag
+/// behind the node that mined the transaction, and a delivery sent before the
+/// registration is visible is rejected with "Request not registered" even
+/// though the registration is on its way.
+async function waitForRegistration(settler, requestId, attempts = 15) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const expectation = await settler.expectations(requestId);
+    if (expectation.subAccount !== ethers.ZeroAddress) return expectation;
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  throw new Error(`the settler did not show the registration for ${shortId(requestId)} in time`);
+}
+
 /// Simulates a successful bridge delivery without calling Superbridge.
 /// Used for demos when no API key is available.
-async function simulateBridgeDelivery(escrow, settler, state, dryRun) {
+async function simulateBridgeDelivery(escrow, settler, targetKeeper, state, dryRun) {
   const ids = await escrow.openRequests(0, 50);
   console.log(`\nopen requests (simulate): ${ids.length}`);
 
@@ -72,8 +85,11 @@ async function simulateBridgeDelivery(escrow, settler, state, dryRun) {
     const request = await escrow.requests(requestId);
     const [subAccount, amount, , status] = request;
 
-    if (state.inFlight[requestId]) {
-      console.log(`  ${shortId(requestId)} already in flight, skipping`);
+    // A request a real bridge is already carrying is left alone: the
+    // simulation would deliver the ETH a second time.
+    const entry = state.inFlight[requestId];
+    if (entry && entry.phase !== "simulated") {
+      console.log(`  ${shortId(requestId)} has a bridge in flight, leaving it alone`);
       continue;
     }
 
@@ -97,6 +113,7 @@ async function simulateBridgeDelivery(escrow, settler, state, dryRun) {
       if (!dryRun) {
         const tx = await settler.register(requestId, subAccount, amount);
         await tx.wait();
+        await waitForRegistration(settler, requestId);
       }
     }
 
@@ -106,6 +123,30 @@ async function simulateBridgeDelivery(escrow, settler, state, dryRun) {
     if (dryRun) {
       console.log(`    would credit the user on the target chain and settle on the source chain`);
       continue;
+    }
+
+    // Superbridge delivers native ETH with no calldata, so the settler only
+    // learns of the arrival through its receive(). The simulation sends the
+    // same plain transfer the bridge would — without it the settler has
+    // nothing to forward and the delivery is rejected. The transfer is
+    // recorded before the next step, so a rerun never sends it twice.
+    if (!entry || !entry.deliveryTxHash) {
+      const deliveryTx = await targetKeeper.sendTransaction({
+        to: await settler.getAddress(),
+        value: amount,
+      });
+      await deliveryTx.wait();
+      state.inFlight[requestId] = {
+        requestId,
+        subAccount,
+        amount: amount.toString(),
+        txHash: deliveryTx.hash,
+        deliveryTxHash: deliveryTx.hash,
+        phase: "simulated",
+        startedAt: new Date().toISOString(),
+      };
+      writeState(state);
+      console.log(`    simulated delivery sent: ${deliveryTx.hash}`);
     }
 
     // Credit the user on Unichain with the full amount.
@@ -254,7 +295,7 @@ async function main() {
 
   // ── simulate: complete the flow without Superbridge API ────────────────
   if (wantSimulate) {
-    await simulateBridgeDelivery(escrow, settler, state, dryRun);
+    await simulateBridgeDelivery(escrow, settler, targetKeeper, state, dryRun);
   }
 
   // ── refund: give back every request that has no bridge running ───────
