@@ -198,7 +198,7 @@ export async function createSubAccount(db, address, mainVaultRef, config, bounds
     // same wallet loses the race and is reported as a conflict instead of
     // failing with a raw UNIQUE constraint error.
     const result = await db.prepare(
-      "INSERT INTO sub_accounts (user_address, main_vault_ref, threshold, target, cooldown, max_daily, is_active, created_at, updated_at, sequence, total_spent_today) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 0, '0') ON CONFLICT(user_address) DO NOTHING"
+      "INSERT INTO sub_accounts (user_address, main_vault_ref, threshold, target, cooldown, max_daily, is_active, created_at, updated_at, sequence, total_spent_today) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 0, '0') ON CONFLICT(user_address) DO UPDATE SET main_vault_ref = excluded.main_vault_ref, threshold = excluded.threshold, target = excluded.target, cooldown = excluded.cooldown, max_daily = excluded.max_daily, is_active = 1, updated_at = excluded.updated_at"
     ).bind(
       owner,
       vaultRef,
@@ -209,10 +209,6 @@ export async function createSubAccount(db, address, mainVaultRef, config, bounds
       now,
       now
     ).run();
-
-    if (result?.meta?.changes === 0) {
-      throw new ConflictError(`Sub-account already exists for address ${owner}`);
-    }
 
     const row = await db.prepare(
       "SELECT * FROM sub_accounts WHERE user_address = ?"

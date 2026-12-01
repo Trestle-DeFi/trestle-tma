@@ -31,6 +31,14 @@ jobs:
         run: npm test
         working-directory: worker
         timeout-minutes: 5
+      - name: Run D1 migrations (trestle-reward-db)
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: worker
+          wranglerVersion: 4.168.0
+          command: d1 migrations apply trestle-reward-db --remote
       - name: Deploy Worker
         uses: cloudflare/wrangler-action@v4
         with:

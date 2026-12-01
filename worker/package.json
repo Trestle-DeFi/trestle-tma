@@ -12,7 +12,9 @@
     "start": "node src/index.js",
     "deploy": "wrangler deploy",
     "deploy:dry-run": "wrangler deploy --dry-run",
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "db:migrate": "wrangler d1 migrations apply trestle-reward-db --remote",
+    "db:migrate:local": "wrangler d1 migrations apply trestle-reward-db --local"
   },
   "dependencies": {
     "hono": "^4.13.23",

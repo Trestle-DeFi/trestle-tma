@@ -129,9 +129,10 @@ const SetForgetPlugin: React.FC = () => {
     } catch (error) {
       // A failed list is not an empty list: the user must be able to tell
       // "the API is unreachable" from "you have no sub-accounts".
+      // Do NOT clear subAccounts on error — keep the last known data.
       console.error('Failed to load sub-accounts:', error);
       setLoadError(error instanceof Error ? error.message : 'Failed to load sub-accounts');
-      setSubAccounts([]);
+      // setSubAccounts([]) removed — stale data is better than a false empty state
       return [];
     } finally {
       setIsLoading(false);
@@ -206,14 +207,23 @@ const SetForgetPlugin: React.FC = () => {
         // Already created on-chain — continue so the UI can be re-synced.
         if (!reason.includes('Sub-account exists')) throw err;
       }
-      const newSubAccount = await createSubAccount(subAccountData);
-      setSubAccounts(prev => [...prev, newSubAccount]);
-      // Also subscribe the new sub-account to reactive events.
-      await ensureSubscriptions([newSubAccount]);
+      try {
+        const newSubAccount = await createSubAccount(subAccountData);
+        setSubAccounts(prev => [...prev, newSubAccount]);
+        // Also subscribe the new sub-account to reactive events.
+        await ensureSubscriptions([newSubAccount]);
+      } catch (err: any) {
+        const reason = String(err?.shortMessage ?? err?.message ?? err);
+        // D1 says it already exists — refresh the list to show it.
+        if (reason.includes('already exists')) {
+          await loadSubAccounts();
+        } else {
+          throw err;
+        }
+      }
       await refreshOnchain();
-      return newSubAccount;
     },
-    [createSubAccountOnchain, createSubAccount, ensureSubscriptions, refreshOnchain]
+    [createSubAccountOnchain, createSubAccount, ensureSubscriptions, refreshOnchain, loadSubAccounts]
   );
 
   const handleUpdateSubAccount = useCallback(
