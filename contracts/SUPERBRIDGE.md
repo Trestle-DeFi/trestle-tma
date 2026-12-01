@@ -1,5 +1,9 @@
 # Set & Forget over Superbridge — native ETH top-ups
 
+> **Buildathon submission:** the deployed addresses, the transaction hashes of
+> a real end-to-end run and the step-by-step demo are in
+> [`../SUBMISSION.md`](../SUBMISSION.md).
+
 > **⚠️ Demo deadline: 3 days.** If you need a working end-to-end demo **without waiting for a Superbridge API key**, use the keeper's simulate mode:
 >
 > ```bash
@@ -617,9 +621,17 @@ What it does:
 
 1. **Claims** the escrowed ETH on Base (same as real flow)
 2. **Registers** the request on the Unichain settler (same as real flow)
-3. **Simulates** bridge delivery — waits a moment, then calls `settler.deliver(requestId, fullAmount)` directly
-4. **Settles** on the escrow with zero shortfall (`escrow.settle{value: 0}`)
+3. **Simulates** bridge delivery — sends the ETH to the settler the way the
+   bridge does, as a plain transfer with no calldata. This is the step the
+   real bridge performs off-chain, and the settler can only notice an arrival
+   through its `receive()`, so the simulation has to send it too.
+4. **Credits** the user with `settler.deliver(requestId, fullAmount)`
+5. **Settles** on the escrow with zero shortfall (`escrow.settle{value: 0}`)
 
 The on-chain result is identical to a successful Superbridge delivery: the user is credited on Unichain, the escrow releases the ETH, and the vault's reserve is correctly debited. No protocol capital is used, and the keeper cannot keep any shortfall (there is none in simulation mode).
+
+The simulated transfer is written to the keeper's state file before the next
+step, so re-running the keeper never sends it twice, and a request that a real
+bridge is already carrying is left alone.
 
 > **Note:** This mode is for demonstration only. In production, use `--run` with a valid `SUPERBRIDGE_API_KEY` so the bridge actually moves ETH across chains. The simulation mode assumes the bridge succeeds; it does not handle bridge failures or partial deliveries.

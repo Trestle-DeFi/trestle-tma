@@ -1,5 +1,18 @@
 # Trestle TMA — Telegram Mini App
 
+> **Reactive Omni Buildathon submission — start here: [`SUBMISSION.md`](SUBMISSION.md).**
+>
+> The buildathon build is **Set & Forget**: a self-funding cross-chain
+> auto-topup. A sub-account that runs out of ETH tops itself up through a
+> reactive contract on Reactive Lasna — no bot watching the balance, no cron
+> job, and no protocol capital. The deployed contracts, the transaction
+> hashes of a full run and how to reproduce it are all in
+> [`SUBMISSION.md`](SUBMISSION.md).
+>
+> The Set & Forget build lives in `contracts/`, `worker/` and
+> `frontend/src/plugins/setForget/`. The rest of this repository is the
+> Trestle TMA app (prior work, outside the submission).
+
 **Legal Disclaimer:** Trestle DeFi (trestle.website) is an independent Web3 ecosystem. We are not affiliated with the Celestia-based "Trestle Protocol" bridge project or any of its subsidiaries.
 
 ## Live

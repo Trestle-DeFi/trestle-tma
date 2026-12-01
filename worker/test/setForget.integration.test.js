@@ -333,22 +333,37 @@ integrationTest(
     assert.equal(list.json.subaccounts[0].address, address);
     assert.equal(list.json.subaccounts[0].maxDaily, 10);
 
-    // Creating the same wallet twice is a conflict, not a duplicate row.
+    // Creating the same wallet twice updates the one row instead of
+    // creating a duplicate or refusing the request: the sub-account
+    // already exists on-chain, so the worker has to accept the call and
+    // re-point it rather than make the user unable to configure it.
     const duplicate = await call(
       "/api/plugins/set-forget/subaccounts",
       jsonPost(
         {
           address,
           mainVault: MAIN_VAULT,
-          threshold: "0.01",
-          target: "0.05",
-          cooldown: 300,
-          maxDaily: 10,
+          threshold: "0.03",
+          target: "0.06",
+          cooldown: 600,
+          maxDaily: 9,
         },
         headers
       )
     );
-    assert.equal(duplicate.status, 409, JSON.stringify(duplicate.json));
+    assert.equal(duplicate.status, 200, JSON.stringify(duplicate.json));
+    assert.equal(duplicate.json.threshold, "0.03");
+    assert.equal(duplicate.json.maxDaily, 9);
+
+    const afterDuplicate = await call("/api/plugins/set-forget/subaccounts", {
+      headers,
+    });
+    assert.equal(afterDuplicate.status, 200);
+    assert.equal(
+      afterDuplicate.json.subaccounts.length,
+      1,
+      "the wallet must still have exactly one sub-account row"
+    );
 
     // The update bug: camelCase `maxDaily` was previously rejected.
     const updated = await call(

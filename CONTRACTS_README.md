@@ -47,6 +47,10 @@ registry.bridgeCreditor   = TrestleSuperBridgeSettler(0xC878166B…)
 
 ### Quick Demo (3‑day deadline — no API key needed)
 
+> The full buildathon submission — the addresses, the transaction hashes of a
+> real run and the step‑by‑step demo — is in
+> [`../SUBMISSION.md`](../SUBMISSION.md).
+
 The keeper has a **simulate mode** that completes the entire auto‑topup flow without calling the Superbridge API. This is for demos and CI where the API key is not available.
 
 ```bash
@@ -63,8 +67,10 @@ What it does:
 
 1. **Claims** the escrowed ETH on Base
 2. **Registers** the request on the Unichain settler
-3. **Simulates** bridge delivery — calls `settler.deliver(requestId, fullAmount)` directly
-4. **Settles** on the escrow with zero shortfall (`escrow.settle{value: 0}`)
+3. **Delivers** the ETH to the settler the way the bridge does — a plain
+   transfer with no calldata, which is the only way the settler can notice it
+4. **Credits** the user with `settler.deliver(requestId, fullAmount)`
+5. **Settles** on the escrow with zero shortfall (`escrow.settle{value: 0}`)
 
 The on-chain result is identical to a successful Superbridge delivery: the user is credited on Unichain, the vault reserve is correctly debited, no protocol capital is used.
 
