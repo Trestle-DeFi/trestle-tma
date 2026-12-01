@@ -119,28 +119,27 @@ contract TrestleSubAccountTest is Test {
         assertEq(subAccount.getVirtualBalance(owner), 5e15);
     }
 
-    function testErc20FeeSpendReportsNativeBalanceShortage() public {
+    /// @dev The registry tracks native coin only. The ERC-20 spend path used
+    /// to spend from the contract's POOLED token balance, which let any
+    /// user — or any user's operator — spend tokens that belonged to
+    /// somebody else.
+    function testTokenSpendsAreRejected() public {
         _create(owner, 5e15, 1e16, 300, 100);
 
         MockFeeToken feeToken = new MockFeeToken();
         feeToken.mint(address(subAccount), 100e6);
 
-        // The fee token is abundant, but the operational wallet is short of
-        // native coin. The requested refill must be denominated in native ETH.
         _fund(owner, 4e15);
         vm.warp(block.timestamp + 301);
 
-        vm.expectEmit(true, false, false, true, address(subAccount));
-        // The indexed account is the caller (sub-account owner), which the
-        // reactive guard uses as the subscription key.
-        emit TrestleSubAccount.LowBalanceDetected(owner, 4e15, 1e16, 1);
-
         vm.prank(owner);
+        vm.expectRevert("Token spends are not supported");
         subAccount.spend(owner, vm.addr(3), 1e6, address(feeToken));
 
+        // Nothing moved: not the pooled tokens, not the user's balance.
         assertEq(address(subAccount).balance, 4e15);
         assertEq(subAccount.getVirtualBalance(owner), 4e15);
-        assertEq(feeToken.balanceOf(address(subAccount)), 99e6);
+        assertEq(feeToken.balanceOf(address(subAccount)), 100e6);
     }
 
     /// @dev One user's balance must be unusable by another user.

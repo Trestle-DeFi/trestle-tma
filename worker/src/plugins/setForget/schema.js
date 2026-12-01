@@ -83,6 +83,30 @@ const SCHEMA_STATEMENTS = [
 let schemaReady = false;
 
 /**
+ * Statements that repair an already-created schema.
+ *
+ * `reactive_subscriptions` was created without a unique constraint on
+ * `sub_account_address`, so a concurrent subscribe could leave two rows for
+ * the same sub-account and the upsert could not be expressed. The duplicates
+ * are removed first (keeping the newest row), then the index is created.
+ */
+const REPAIR_STATEMENTS = [
+  `DELETE FROM reactive_callback_logs
+     WHERE subscription_id IN (
+       SELECT id FROM reactive_subscriptions
+        WHERE id NOT IN (
+          SELECT MAX(id) FROM reactive_subscriptions GROUP BY sub_account_address
+        )
+     )`,
+  `DELETE FROM reactive_subscriptions
+     WHERE id NOT IN (
+       SELECT MAX(id) FROM reactive_subscriptions GROUP BY sub_account_address
+     )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_reactive_subscriptions_sub_account
+     ON reactive_subscriptions(sub_account_address)`,
+];
+
+/**
  * Ensure the plugin's D1 tables exist. Idempotent and safe to call per-request.
  */
 export async function ensurePluginSchema(db) {
@@ -94,6 +118,15 @@ export async function ensurePluginSchema(db) {
     } catch (e) {
       // A concurrent worker instance may have created it first — harmless.
       if (!/already exists/i.test(e.message)) throw e;
+    }
+  }
+  for (const stmt of REPAIR_STATEMENTS) {
+    try {
+      await db.prepare(stmt).run();
+    } catch (e) {
+      // The repair is best-effort: a read-only replica or a locked table
+      // must not take the whole API down.
+      console.warn("Plugin schema repair skipped:", e.message);
     }
   }
   schemaReady = true;

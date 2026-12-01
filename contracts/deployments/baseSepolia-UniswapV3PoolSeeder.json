@@ -1,0 +1,11 @@
+{
+  "network": "baseSepolia",
+  "contract": "UniswapV3PoolSeeder",
+  "address": "0x73B8BB603322FDc7DEAa458aD23309baea3791f6",
+  "deployer": "0x9280b24542a52cEE54a78dB65A497D8BeC4BAB94",
+  "source": "contracts/script/UniswapV3PoolSeeder.sol",
+  "purpose": "Deployment utility: creates and seeds the price-matched Uniswap V3 pool. Not part of the protocol.",
+  "deployedWith": "forge create script/UniswapV3PoolSeeder.sol:UniswapV3PoolSeeder --rpc-url $BASE_SEPOLIA_RPC --private-key $PRIVATE_KEY --broadcast",
+  "timestamp": "2026-11-29T22:05:00.000Z",
+  "txHash": "0xf034319ca81aca68bb72539932328f317b4d71a27a4839c89dac6d531b85ca1d"
+}

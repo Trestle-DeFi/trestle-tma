@@ -61,6 +61,13 @@ contract TrestleReactiveGuardTest is Test {
         guard.setupSubscription(subAccount, 10);
     }
 
+    function _slicePayload(bytes memory payload, uint256 start) internal pure returns (bytes memory sliced) {
+        sliced = new bytes(payload.length - start);
+        for (uint256 i = 0; i < sliced.length; i++) {
+            sliced[i] = payload[start + i];
+        }
+    }
+
     function _log(uint64 sequence, uint256 currentBalance, uint256 target, uint256 txHash, uint256 logIndex)
         internal
         view
@@ -118,10 +125,12 @@ contract TrestleReactiveGuardTest is Test {
         MockReactiveSystem etchedSystem = MockReactiveSystem(SYSTEM_ADDRESS);
         assertEq(etchedSystem.requestedChainId(), 84532);
         assertEq(etchedSystem.requestedRecipient(), callbackRecipient);
-        assertEq(etchedSystem.requestedGasLimit(), 250000);
+        assertEq(etchedSystem.requestedGasLimit(), 1500000);
 
+        bytes memory payload = etchedSystem.requestedPayload();
+        assertEq(bytes4(payload), bytes4(keccak256("releaseTopup(address,bytes32,address,uint256,uint256,uint64)")));
         (address injected, bytes32 requestId, address destination, uint256 amount, uint256 timestamp, uint64 sequence) =
-            abi.decode(etchedSystem.requestedPayload(), (address, bytes32, address, uint256, uint256, uint64));
+            abi.decode(_slicePayload(payload, 4), (address, bytes32, address, uint256, uint256, uint64));
         require(injected == address(0), "injected sender mismatch");
         require(destination == subAccount, "destination mismatch");
         require(amount == 5e15, "amount mismatch");
@@ -211,11 +220,60 @@ contract TrestleReactiveGuardTest is Test {
 
     /// @dev A user pauses their own auto-topup without any owner action.
     function testUserCanPauseTheirOwnSubscription() public {
+        // One refill has already used part of today's allowance.
+        vm.prank(SYSTEM_ADDRESS);
+        guard.react(_log(1, 5e15, 1e16, 42, 0));
+
         vm.prank(subAccount);
         guard.pauseSubscription(subAccount);
 
         assertFalse(guard.getSubscriptionStatus(subAccount).isActive);
-        assertEq(guard.getSubscriptionStatus(subAccount).dailyRefillCount, 0);
+        // The daily counter is NOT cleared. Pausing and resuming used to
+        // hand the user a fresh daily allowance, which defeated the
+        // protocol's rate limit.
+        assertEq(guard.getSubscriptionStatus(subAccount).dailyRefillCount, 1);
+    }
+
+    /// @dev A configuration change must not reset the daily refill counter
+    /// either: nudging the cooldown by a second used to buy a fresh daily
+    /// allowance.
+    function testAConfigurationChangeDoesNotResetTheDailyCounter() public {
+        vm.prank(SYSTEM_ADDRESS);
+        guard.react(_log(1, 5e15, 1e16, 42, 0));
+        assertEq(guard.getSubscriptionStatus(subAccount).dailyRefillCount, 1);
+
+        vm.prank(subAccount);
+        guard.updateSubscription(subAccount, true, 10, 900);
+
+        assertEq(guard.getSubscriptionStatus(subAccount).dailyRefillCount, 1);
+        assertEq(guard.getSubscriptionStatus(subAccount).cooldown, 900);
+    }
+
+    /// @dev The owner may stop a top-up — that is its kill switch — but it
+    /// may never start one: resuming spends the user's reserve without their
+    /// consent.
+    function testOwnerCannotResumeAUserSubscription() public {
+        vm.prank(subAccount);
+        guard.pauseSubscription(subAccount);
+
+        vm.prank(owner);
+        vm.expectRevert("Not sub-account owner");
+        guard.updateSubscription(subAccount, true, 10);
+    }
+
+    /// @dev The cooldown has a protocol ceiling as well as a floor, so the
+    /// owner cannot freeze a user's auto-topup with an enormous cooldown.
+    function testMaxCooldownPeriodIsEnforced() public {
+        vm.prank(owner);
+        guard.setMaxCooldownPeriod(600);
+
+        vm.prank(subAccount);
+        vm.expectRevert("Cooldown too long");
+        guard.updateSubscription(subAccount, true, 10, 601);
+
+        vm.prank(subAccount);
+        guard.updateSubscription(subAccount, true, 10, 600);
+        assertEq(guard.getSubscriptionStatus(subAccount).cooldown, 600);
     }
 
     /// @dev Nobody may register on another user's behalf. The old code let

@@ -1,10 +1,11 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useAccount } from 'wagmi';
 import { ConfigurationPanel } from './ConfigurationPanel';
 import SubAccountCard from '../../plugins/setForget/components/SubAccountCard';
 import { useSubAccount, SubAccount } from '../../plugins/setForget/hooks/useSubAccount';
 import { useReactive } from '../../plugins/setForget/hooks/useReactive';
 import { useConfiguration } from '../../plugins/setForget/hooks/useConfiguration';
+import { useOnchain } from '../../plugins/setForget/hooks/useOnchain';
 import { DEFAULT_PREFERENCES, UserPreferenceValues } from '../../plugins/setForget/config';
 import { SET_FORGET_CONTRACTS, CHAIN_CONFIG } from '../../config/contracts';
 
@@ -24,10 +25,17 @@ export const ConfigurationManager: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'core' | 'advanced' | 'history'>('core');
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [showConfigurationPanel, setShowConfigurationPanel] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [isTxPending, setIsTxPending] = useState(false);
 
   const { fetchSubAccounts, updateSubAccount, deleteSubAccount } = useSubAccount();
   const { status: reactiveStatus } = useReactive();
   const { preferences: storedPreferences, history, loadPreferences, savePreferences, loadHistory } = useConfiguration();
+  // Pausing and resuming are on-chain actions on the user's own guard
+  // subscription. The D1 index only mirrors the result — flipping the flag in
+  // the index alone would leave the guard running and keep draining the
+  // user's reserve.
+  const { pauseSelf, resumeSelf } = useOnchain();
 
   useEffect(() => {
     if (walletAddress) {
@@ -79,19 +87,64 @@ export const ConfigurationManager: React.FC = () => {
 
   const handleConfigurationChange = (newPrefs: Partial<UserPreferences>) => {
     if (!walletAddress) return;
-    
+
     const updatedPrefs = {
       ...DEFAULT_PREFERENCES,
       ...userPreferences,
       ...newPrefs,
       lastUpdated: Date.now(),
     } as UserPreferences;
-    
+
+    // The panel already persisted the preferences, so the manager only keeps
+    // its own copy in sync. Saving again would issue a second write and bump
+    // `lastUpdated` twice for a single user action.
     setUserPreferences(updatedPrefs);
-    savePreferences(walletAddress, updatedPrefs).catch((error) => {
-      console.error('Failed to persist preferences:', error);
-    });
   };
+
+  /** Pause the user's own subscription on the guard, then mirror it. */
+  const handlePause = useCallback(
+    async (account: SubAccount) => {
+      setActionError(null);
+      try {
+        setIsTxPending(true);
+        await pauseSelf();
+        await updateSubAccount(account.address, { isActive: false });
+        setUserConfigurations(prev =>
+          prev.map(acc => (acc.address === account.address ? { ...acc, isActive: false } : acc))
+        );
+      } catch (error: any) {
+        const message = error?.shortMessage || error?.message || 'Failed to pause auto-topup';
+        setActionError(message);
+      } finally {
+        setIsTxPending(false);
+      }
+    },
+    [pauseSelf, updateSubAccount]
+  );
+
+  /** Resume the user's own subscription on the guard, then mirror it. */
+  const handleResume = useCallback(
+    async (account: SubAccount) => {
+      setActionError(null);
+      try {
+        setIsTxPending(true);
+        await resumeSelf({
+          maxDaily: account.maxDaily || 10,
+          cooldown: account.cooldown || 300,
+        });
+        await updateSubAccount(account.address, { isActive: true });
+        setUserConfigurations(prev =>
+          prev.map(acc => (acc.address === account.address ? { ...acc, isActive: true } : acc))
+        );
+      } catch (error: any) {
+        const message = error?.shortMessage || error?.message || 'Failed to resume auto-topup';
+        setActionError(message);
+      } finally {
+        setIsTxPending(false);
+      }
+    },
+    [resumeSelf, updateSubAccount]
+  );
 
   const handleSubAccountUpdate = async (address: string, updates: Partial<UserConfiguration>) => {
     try {
@@ -266,6 +319,10 @@ export const ConfigurationManager: React.FC = () => {
         <div className="bg-white rounded-xl border border-gray-200 p-6">
           <h2 className="text-lg font-semibold mb-4">Your Sub-Account Configurations</h2>
           
+          {actionError && (
+            <p className="text-sm text-red-600 mb-4">{actionError}</p>
+          )}
+
           {isLoading ? (
             <p className="text-center text-gray-500 py-4">Loading configurations...</p>
           ) : userConfigurations.length === 0 ? (
@@ -283,6 +340,8 @@ export const ConfigurationManager: React.FC = () => {
                   account={config}
                   onUpdate={handleSubAccountUpdate}
                   onDelete={handleSubAccountDelete}
+                  onPause={handlePause}
+                  onResume={handleResume}
                 />
               ))}
             </div>

@@ -1,4 +1,4 @@
-import { useCallback } from 'react';
+import { useCallback, useRef } from 'react';
 import { useAccount, usePublicClient, useSwitchChain, useWriteContract } from 'wagmi';
 import { ChainMismatchError, parseEther, formatEther, type Address } from 'viem';
 import { SET_FORGET_CONTRACTS, CHAIN_CONFIG, CHAIN_KEY_BY_ID } from '../../../config/contracts';
@@ -21,6 +21,16 @@ export const VAULT_ABI = [
     name: 'withdraw',
     stateMutability: 'nonpayable',
     inputs: [{ name: 'amount', type: 'uint256' }],
+    outputs: [],
+  },
+  {
+    type: 'function',
+    name: 'migrateReserve',
+    stateMutability: 'payable',
+    inputs: [
+      { name: 'sourceVault', type: 'address' },
+      { name: 'amount', type: 'uint256' },
+    ],
     outputs: [],
   },
   {
@@ -331,6 +341,26 @@ async function readChainLimits(
 export interface OnchainState {
   /** The user's reserve in the vault, in wei. */
   reserveBalance: bigint;
+  /**
+   * The user's reserve still sitting in the previous vault, in wei. It is
+   * moved over with two user transactions — a withdrawal and a migration in
+   * — because the previous vault pays a user's reserve to the user's own
+   * address and no contract can pull it out on their behalf.
+   */
+  legacyReserveBalance: bigint;
+  /**
+   * How much of that reserve can actually be moved. The previous vault's
+   * ledger can promise more than the vault holds, and a withdrawal of the
+   * recorded amount reverts with "Transfer failed", so the amount that can
+   * move is capped at the vault's own ETH balance.
+   */
+  legacyMigratableBalance: bigint;
+  /**
+   * The part of the recorded reserve that the previous vault no longer
+   * holds. It was spent on the callback fees the previous vault charged to
+   * the reserve, so no migration can bring it back.
+   */
+  legacyReserveShortfall: bigint;
   /** The user's operational balance held by the registry, in wei. */
   virtualBalance: bigint;
   /** The user's effective daily top-up request cap. */
@@ -355,6 +385,9 @@ export interface OnchainState {
 
 export const EMPTY_ONCHAIN_STATE: OnchainState = {
   reserveBalance: 0n,
+  legacyReserveBalance: 0n,
+  legacyMigratableBalance: 0n,
+  legacyReserveShortfall: 0n,
   virtualBalance: 0n,
   dailyLimit: 0,
   hasSubAccount: false,
@@ -390,6 +423,13 @@ export const useOnchain = () => {
   const unichainClient = usePublicClient({ chainId: SET_FORGET_CONTRACTS.subAccount.chainId });
   const lasnaClient = usePublicClient({ chainId: SET_FORGET_CONTRACTS.reactiveGuard.chainId });
 
+  // The wallet's current chain is read at CALL time. The write helpers are
+  // memoized, so a callback created before a chain switch would otherwise
+  // decide whether to switch based on the chain as it was back then — and
+  // could skip a needed switch or name a stale chain in its error message.
+  const currentChainIdRef = useRef<number | undefined>(currentClient?.chain?.id);
+  currentChainIdRef.current = currentClient?.chain?.id;
+
   const user = address as Address | undefined;
 
   const requireUser = (): Address => {
@@ -399,7 +439,7 @@ export const useOnchain = () => {
 
   const switchTo = async (chainId: number, force = false) => {
     if (!currentClient) throw new Error('No wallet client available');
-    if (force || currentClient.chain?.id !== chainId) {
+    if (force || currentChainIdRef.current !== chainId) {
       await switchChainAsync({ chainId });
     }
   };
@@ -455,7 +495,7 @@ export const useOnchain = () => {
         ) {
           const chain = CHAIN_CONFIG[CHAIN_KEY_BY_ID[params.chainId]];
           throw new Error(
-            `Your wallet is still on chain ${currentClient?.chain?.id}. ` +
+            `Your wallet is still on chain ${currentChainIdRef.current}. ` +
               `Switch it to ${chain?.name ?? `chain ${params.chainId}`} ` +
               `(id ${params.chainId}) and approve the prompt, then try again.`,
           );
@@ -518,6 +558,74 @@ export const useOnchain = () => {
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [user, switchChainAsync, writeContractAsync]
+  );
+
+  /**
+   * Move the caller's own reserve from the previous vault into this one.
+   *
+   * The previous vault pays a user's reserve to the user's OWN address — its
+   * `withdraw` pays `msg.sender` — so no contract can pull a user's funds
+   * out of it on their behalf. The migration is therefore two transactions,
+   * both signed by the user: the withdrawal and the migration in.
+   */
+  const migrateReserve = useCallback(
+    async (amountWei?: bigint) => {
+      const me = requireUser();
+      if (!baseClient) throw new Error('No Base client available');
+      const legacy = SET_FORGET_CONTRACTS.legacyMainVault;
+
+      const legacyBalance = (await baseClient.readContract({
+        address: legacy.address,
+        abi: VAULT_ABI,
+        functionName: 'balances',
+        args: [me],
+      })) as bigint;
+
+      // The previous vault's ledger can promise more than the vault holds.
+      // On the live testnet deployment it does — the vault's whole ETH
+      // balance is smaller than the reserve it records — and withdrawing the
+      // recorded amount reverts with "Transfer failed". The vault can never
+      // pay out more than it holds, so the amount that can be moved is the
+      // smaller of the two.
+      const legacyEth = await baseClient.getBalance({ address: legacy.address });
+      const available = legacyBalance < legacyEth ? legacyBalance : legacyEth;
+      const amount = amountWei ?? available;
+      if (amount <= 0n) {
+        throw new Error('There is nothing to migrate in the previous vault.');
+      }
+      if (amount > available) {
+        throw new Error(
+          'That is more than the previous vault can actually pay for you.',
+        );
+      }
+
+      // 1. The previous vault pays the user's own address. The withdrawal
+      //    has to be mined before the ETH can be sent on, so wait for it.
+      const withdraw = await write({
+        chainId: legacy.chainId,
+        abi: VAULT_ABI,
+        address: legacy.address,
+        functionName: 'withdraw',
+        args: [amount],
+      });
+      const receipt = await baseClient.waitForTransactionReceipt({ hash: withdraw });
+      if (receipt.status !== 'success') {
+        throw new Error('The withdrawal failed, so nothing was migrated.');
+      }
+
+      // 2. The user sends the same ETH to this vault, which credits the
+      //    reserve and records where it came from.
+      return write({
+        chainId: SET_FORGET_CONTRACTS.mainVault.chainId,
+        abi: VAULT_ABI,
+        address: SET_FORGET_CONTRACTS.mainVault.address,
+        functionName: 'migrateReserve',
+        args: [legacy.address, amount],
+        value: amount,
+      });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [user, switchChainAsync, writeContractAsync, baseClient]
   );
 
   /** Set the caller's own daily top-up request cap. */
@@ -719,14 +827,37 @@ export const useOnchain = () => {
     const me = requireUser();
     if (!baseClient || !unichainClient || !lasnaClient) return EMPTY_ONCHAIN_STATE;
 
-    const [reserveBalance, dailyLimit, virtualBalance, subAccount, subscription] = await Promise.all([
+    const [
+      reserveBalance,
+      legacyReserveBalance,
+      legacyVaultEth,
+      dailyLimit,
+      virtualBalance,
+      subAccount,
+      subscription,
+    ] = await Promise.all([
       baseClient.readContract({
         address: SET_FORGET_CONTRACTS.mainVault.address,
         abi: VAULT_ABI,
         functionName: 'balances',
         args: [me],
       }) as Promise<bigint>,
-      baseClient.readContract({
+      // The reserve the user has not migrated out of the previous vault yet.
+      // A failed read is not fatal: it just means nothing is shown to migrate.
+      baseClient
+        .readContract({
+          address: SET_FORGET_CONTRACTS.legacyMainVault.address,
+          abi: VAULT_ABI,
+          functionName: 'balances',
+          args: [me],
+        })
+        .catch(() => 0n) as Promise<bigint>,
+      // What the previous vault actually holds. Its ledger can promise more
+      // than the vault has, and a withdrawal of the recorded amount reverts
+      // with "Transfer failed", so the amount that can move is capped here.
+      baseClient
+        .getBalance({ address: SET_FORGET_CONTRACTS.legacyMainVault.address })
+        .catch(() => 0n) as Promise<bigint>,      baseClient.readContract({
         address: SET_FORGET_CONTRACTS.mainVault.address,
         abi: VAULT_ABI,
         functionName: 'getEffectiveDailyLimit',
@@ -771,8 +902,18 @@ export const useOnchain = () => {
     // fatal — the fallback mirrors the current deployment.
     const limits = await readChainLimits(baseClient, unichainClient, lasnaClient);
 
+    // The previous vault can hold less ETH than its ledger records. Only
+    // what it holds can be withdrawn, so the migratable amount is the
+    // smaller of the two and the difference is the shortfall.
+    const legacyMigratableBalance =
+      legacyReserveBalance < legacyVaultEth ? legacyReserveBalance : legacyVaultEth;
+    const legacyReserveShortfall = legacyReserveBalance - legacyMigratableBalance;
+
     return {
       reserveBalance,
+      legacyReserveBalance,
+      legacyMigratableBalance,
+      legacyReserveShortfall,
       virtualBalance,
       dailyLimit: Number(dailyLimit),
       hasSubAccount: subAccount.owner !== '0x0000000000000000000000000000000000000000',
@@ -797,6 +938,7 @@ export const useOnchain = () => {
     setSubAccountActive,
     depositReserve,
     withdrawReserve,
+    migrateReserve,
     fundOperationalWallet,
     withdrawOperational,
     setDailyRequestLimit,

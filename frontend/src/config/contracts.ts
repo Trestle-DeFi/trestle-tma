@@ -131,14 +131,16 @@ export const CONTRACT_ADDRESSES: Record<number, Record<ContractName, `0x${string
 export const SET_FORGET_CONTRACTS = {
   mainVault: {
     chainId: 84532,
-    address: "0xbF649Fdf17203ad9432d25EEDF277B85b854F36f",
+    address: "0x2B7d4Ad5507ac79Ddc818e16549Fb4877c63760a",
     name: "TrestleMainVault",
     role: "origin",
   },
-  ccipBridge: {
+  // The escrow holds a pending top-up on Base and refunds what the bridge
+  // did not deliver. It is the vault's `topupBridge`.
+  superBridgeEscrow: {
     chainId: 84532,
-    address: "0x92011256eB929Ee92c501c67d461B505aB8edaFC",
-    name: "TrestleCCIPBridge",
+    address: "0xB8d1dE2A292eeB8d2aEF27D5294cD077F007e9c4",
+    name: "TrestleSuperBridgeEscrow",
     role: "bridge",
   },
   subAccount: {
@@ -147,17 +149,29 @@ export const SET_FORGET_CONTRACTS = {
     name: "TrestleSubAccount",
     role: "destination",
   },
-  ccipReceiver: {
+  // The settler receives the bridged ETH on Unichain and credits the user's
+  // sub-account. It is the registry's `bridgeCreditor`.
+  superBridgeSettler: {
     chainId: 1301,
-    address: "0xB0aAcF8b6345f3342781d1A3D995D84375DB7d8E",
-    name: "TrestleCCIPReceiver",
+    address: "0xC878166Bc446cb6Db91Dc55e9CcD1405834bc06B",
+    name: "TrestleSuperBridgeSettler",
     role: "receiver",
   },
   reactiveGuard: {
     chainId: 5318007,
-    address: "0x93b1152F710d325154bF7A095c7509DA173DA25F",
+    address: "0x6A08C1eE8102B41935a758b5E3093b075113E615",
     name: "TrestleReactiveGuard",
     role: "reactive",
+  },
+  // The vault of the previous deployment. It still holds the reserves of the
+  // users who have not migrated yet: a previous vault pays a user's reserve
+  // to the user's own address, so the user withdraws it and then migrates it
+  // into the current vault in a second transaction.
+  legacyMainVault: {
+    chainId: 84532,
+    address: "0x33F04DEa7F26a7Ef5FEE9dBDbA8751CEC60bB213",
+    name: "TrestleMainVault (previous deployment)",
+    role: "legacy",
   },
 } as const;
 

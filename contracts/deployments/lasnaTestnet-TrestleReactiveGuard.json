@@ -1,7 +1,7 @@
 {
   "network": "lasnaTestnet",
   "contract": "TrestleReactiveGuard",
-  "address": "0x93b1152F710d325154bF7A095c7509DA173DA25F",
+  "address": "0x6A08C1eE8102B41935a758b5E3093b075113E615",
   "deployer": "0x9280b24542a52cEE54a78dB65A497D8BeC4BAB94",
   "originChainId": 1301,
   "originContract": "0x5c6F85EdcCC12E4B0c096bd002fD27699B7Ae740",
@@ -11,6 +11,6 @@
     "0x5c6F85EdcCC12E4B0c096bd002fD27699B7Ae740",
     "0x51ade1b66b4d8c165822344a89904b54817158763b47b9faacee15c7645199ec"
   ],
-  "timestamp": "2026-11-26T15:16:58.549Z",
-  "txHash": "0xb66526e3c37c20ebb3ff912030bd320678d0125f5331a7d590c3384f534f5ef2"
+  "timestamp": "2026-11-28T19:43:08.071Z",
+  "txHash": "0x382d1c7f54269ce22d3883eb1f0fc87b0008dbc0d67c9e71840bc5c7205b3e1e"
 }

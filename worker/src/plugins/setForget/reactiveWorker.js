@@ -1,9 +1,19 @@
 import { createPublicClient, http, keccak256, toHex } from "viem";
+import { normalizeAddress } from "./auth.js";
+import {
+  ValidationError,
+  NotFoundError,
+  ConflictError,
+} from "./subAccountWorker.js";
 
 // ─── On-chain configuration ────────────────────────────────────────────────
 // ReactiveGuard lives on Lasna (Reactive Network testnet, chainId 5318007).
-export const DEFAULT_GUARD_ADDRESS = "0x93b1152F710d325154bF7A095c7509DA173DA25F";
+export const DEFAULT_GUARD_ADDRESS = "0x6A08C1eE8102B41935a758b5E3093b075113E615";
 export const DEFAULT_LASNA_RPC = "https://lasna-rpc.rnk.dev/";
+
+// The vault refuses a top-up below this amount, so the mirror never records
+// one either (contracts/src/TrestleMainVault.sol, MIN_TOPUP_AMOUNT).
+export const MIN_TOPUP_AMOUNT = 1_000_000_000_000_000;
 
 // topic0 of the origin-chain event the guard reacts to:
 //   LowBalanceDetected(address indexed subAccount, uint256 currentBalance, uint256 targetTopUp, uint64 sequence)
@@ -62,6 +72,13 @@ const GUARD_ABI = [
     stateMutability: "view",
     inputs: [],
     outputs: [{ type: "address" }],
+  },
+  {
+    type: "function",
+    name: "maxDailyRefillsLimit",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ type: "uint64" }],
   },
   {
     type: "function",
@@ -152,10 +169,28 @@ export async function readOnChainSubscription(env, subAccountAddress) {
 }
 
 /**
+ * Read the protocol-wide cap on daily refills from the guard.
+ *
+ * Every contract in the path enforces its own limit, so the effective bound
+ * is the strictest one. The guard's cap is the binding limit in the current
+ * deployment (the registry allows 1000 daily spends and the vault 100 daily
+ * requests, but the guard only permits 10 daily refills).
+ */
+export async function readGuardMaxDailyLimit(env = {}) {
+  const { guardAddress } = guardConfig(env);
+  const client = lasnaClient(env);
+  const limit = await client.readContract({
+    address: guardAddress,
+    abi: GUARD_ABI,
+    functionName: "maxDailyRefillsLimit",
+  });
+  return Number(limit);
+}
+
+/**
  * Read the live Reactive Network configuration from the guard on Lasna.
  */
-export async function readOnChainGuardConfig(env) {
-  const { guardAddress } = guardConfig(env);
+export async function readOnChainGuardConfig(env) {  const { guardAddress } = guardConfig(env);
   const client = lasnaClient(env);
   const [originChainId, originContract, lowBalanceTopic, recipient] = await Promise.all([
     client.readContract({ address: guardAddress, abi: GUARD_ABI, functionName: "ORIGIN_CHAIN_ID" }),
@@ -188,32 +223,40 @@ function mapSubscription(row) {
  * the existing row rather than creating a duplicate.
  */
 export async function persistSubscription(db, subAccountAddress, callbackUrl, lasnaTopic = LOW_BALANCE_TOPIC) {
-  const now = Math.floor(Date.now() / 1000);
-  const existing = await db.prepare(
-    "SELECT id FROM reactive_subscriptions WHERE sub_account_address = ?"
-  ).bind(subAccountAddress).first();
-
-  if (existing) {
-    await db.prepare(
-      "UPDATE reactive_subscriptions SET callback_url = ?, lasna_topic = ?, is_active = 1, last_check = ? WHERE id = ?"
-    ).bind(callbackUrl, lasnaTopic, now, existing.id).run();
-  } else {
-    await db.prepare(
-      "INSERT INTO reactive_subscriptions (sub_account_address, lasna_topic, callback_url, is_active, last_check, created_at) VALUES (?, ?, ?, 1, ?, ?)"
-    ).bind(subAccountAddress, lasnaTopic, callbackUrl, now, now).run();
+  const owner = normalizeAddress(subAccountAddress);
+  if (!owner) {
+    throw new ValidationError("subAccountAddress must be a valid wallet address");
   }
+  const now = Math.floor(Date.now() / 1000);
+
+  // The unique index on sub_account_address makes this an upsert: two
+  // concurrent requests for the same sub-account can no longer leave two
+  // subscription rows behind.
+  await db.prepare(
+    "INSERT INTO reactive_subscriptions (sub_account_address, lasna_topic, callback_url, is_active, last_check, created_at) VALUES (?, ?, ?, 1, ?, ?) ON CONFLICT(sub_account_address) DO UPDATE SET callback_url = excluded.callback_url, lasna_topic = excluded.lasna_topic, is_active = 1, last_check = excluded.last_check"
+  ).bind(owner, lasnaTopic, callbackUrl, now, now).run();
 
   const row = await db.prepare(
     "SELECT * FROM reactive_subscriptions WHERE sub_account_address = ?"
-  ).bind(subAccountAddress).first();
+  ).bind(owner).first();
 
   return mapSubscription(row);
 }
 
-export async function listSubscriptions(db) {
-  const { results } = await db.prepare(
-    "SELECT * FROM reactive_subscriptions ORDER BY created_at DESC"
-  ).all();
+/**
+ * List the mirrored subscriptions. When an address is given only that
+ * wallet's rows are returned.
+ */
+export async function listSubscriptions(db, address = null) {
+  const owner = address ? normalizeAddress(address) : null;
+  if (address && !owner) return [];
+  const { results } = owner
+    ? await db.prepare(
+        "SELECT * FROM reactive_subscriptions WHERE sub_account_address = ? ORDER BY created_at DESC"
+      ).bind(owner).all()
+    : await db.prepare(
+        "SELECT * FROM reactive_subscriptions ORDER BY created_at DESC"
+      ).all();
   return (results || []).map(mapSubscription);
 }
 
@@ -224,8 +267,9 @@ export async function listSubscriptions(db) {
  * `subscriptionCount` is the number of active on-chain subscriptions mirrored
  * in D1; `pendingCount` and `lastTrigger` come from the worker's own D1 state.
  */
-export async function getReactiveStatus(db, env = {}) {
+export async function getReactiveStatus(db, env = {}, address = null) {
   const { guardAddress } = guardConfig(env);
+  const owner = address ? normalizeAddress(address) : null;
 
   let onChainSubscriptionCount = 0;
   let isConnected = false;
@@ -241,7 +285,12 @@ export async function getReactiveStatus(db, env = {}) {
   }
 
   // Merge the D1 mirror with live on-chain truth where possible.
-  const stored = await listSubscriptions(db).catch(() => []);
+  const stored = await listSubscriptions(db, owner).catch(() => []);
+  // The mirror and the chain are two independent facts. `subscriptionCount`
+  // is what the app has on file; `onChainSubscriptionCount` is what the
+  // guard really holds. They used to be the same number, which hid the
+  // difference between "mirrored" and "live".
+  const mirroredSubscriptionCount = stored.length;
   subscriptions = await Promise.all(
     stored.map(async (sub) => {
       const configRow = await db
@@ -269,6 +318,7 @@ export async function getReactiveStatus(db, env = {}) {
           isActive: chain.isActive,
           config: userConfig,
           onChain: {
+            isActive: chain.isActive,
             maxDailyRefills: chain.maxDailyRefills,
             dailyRefillCount: chain.dailyRefillCount,
             lastRefillDay: chain.lastRefillDay,
@@ -282,20 +332,28 @@ export async function getReactiveStatus(db, env = {}) {
       }
     })
   );
-  onChainSubscriptionCount = subscriptions.filter((sub) => sub.isActive).length;
+  onChainSubscriptionCount = subscriptions.filter((sub) => sub.onChain?.isActive).length;
 
-  const pendingRow = await db.prepare(
-    "SELECT COUNT(*) AS c FROM topup_requests WHERE status = 'pending'"
-  ).first().catch(() => null);
+  const pendingRow = owner
+    ? await db.prepare(
+        "SELECT COUNT(*) AS c FROM topup_requests WHERE status = 'pending' AND sub_account_address = ?"
+      ).bind(owner).first().catch(() => null)
+    : await db.prepare(
+        "SELECT COUNT(*) AS c FROM topup_requests WHERE status = 'pending'"
+      ).first().catch(() => null);
 
-  const lastEventRow = await db.prepare(
-    "SELECT MAX(timestamp) AS t FROM sub_account_events"
-  ).first().catch(() => null);
+  const lastEventRow = owner
+    ? await db.prepare(
+        "SELECT MAX(timestamp) AS t FROM sub_account_events WHERE sub_account_address = ?"
+      ).bind(owner).first().catch(() => null)
+    : await db.prepare(
+        "SELECT MAX(timestamp) AS t FROM sub_account_events"
+      ).first().catch(() => null);
 
   const lastTriggerTs = lastEventRow?.t ? Number(lastEventRow.t) : null;
 
   return {
-    subscriptionCount: onChainSubscriptionCount,
+    subscriptionCount: mirroredSubscriptionCount,
     onChainSubscriptionCount,
     pendingCount: pendingRow ? Number(pendingRow.c) : 0,
     lastTrigger: lastTriggerTs ? new Date(lastTriggerTs * 1000).toISOString() : null,
@@ -312,45 +370,69 @@ export async function getReactiveStatus(db, env = {}) {
  * Records the top-up request and emits an audit event.
  */
 export async function processReactiveCallback(db, env, { subAccountAddress, requestId, amount, eventData }) {
+  const owner = normalizeAddress(subAccountAddress);
+  if (!owner) {
+    throw new ValidationError("subAccountAddress must be a valid wallet address");
+  }
+
   const subAccount = await db.prepare(
     "SELECT * FROM sub_accounts WHERE user_address = ?"
-  ).bind(subAccountAddress).first();
+  ).bind(owner).first();
 
   if (!subAccount) {
-    throw new Error(`Sub-account not found: ${subAccountAddress}`);
+    throw new NotFoundError(`Sub-account not found: ${owner}`);
   }
   if (!subAccount.is_active) {
-    throw new Error(`Sub-account is not active: ${subAccountAddress}`);
+    throw new ValidationError(`Sub-account is not active: ${owner}`);
+  }
+
+  // The vault refuses a top-up below MIN_TOPUP_AMOUNT, so the mirror never
+  // records one either.
+  const parsedAmount = Number(amount ?? 0);
+  if (!Number.isFinite(parsedAmount) || !Number.isInteger(parsedAmount) || parsedAmount < MIN_TOPUP_AMOUNT) {
+    throw new ValidationError(`Amount must be at least ${MIN_TOPUP_AMOUNT} wei`);
   }
 
   const now = Math.floor(Date.now() / 1000);
 
   if (requestId) {
-    await db.prepare(
-      `INSERT INTO topup_requests (request_id, sub_account_address, amount, status, created_at, callback_triggered_at, expires_at, callback_data)
-       VALUES (?, ?, ?, 'settled', ?, ?, ?, ?)
-       ON CONFLICT(request_id) DO UPDATE SET status = 'settled', callback_triggered_at = excluded.callback_triggered_at, callback_data = excluded.callback_data`
-    ).bind(
-      requestId,
-      subAccountAddress,
-      String(amount ?? "0"),
-      now,
-      now,
-      now + 3600,
-      eventData ? JSON.stringify(eventData) : null
-    ).run();
+    const existing = await db.prepare(
+      "SELECT * FROM topup_requests WHERE request_id = ?"
+    ).bind(requestId).first();
+
+    if (existing) {
+      // A request id is recorded once. A second callback for the same id may
+      // not change the amount that was already settled.
+      if (String(existing.amount) !== String(parsedAmount)) {
+        throw new ConflictError(`Request ${requestId} was already recorded with a different amount`);
+      }
+    } else {
+      await db.prepare(
+        `INSERT INTO topup_requests (request_id, sub_account_address, amount, status, created_at, callback_triggered_at, expires_at, callback_data)
+         VALUES (?, ?, ?, 'settled', ?, ?, ?, ?)`
+      ).bind(
+        requestId,
+        owner,
+        String(parsedAmount),
+        now,
+        now,
+        now + 3600,
+        eventData ? JSON.stringify(eventData) : null
+      ).run();
+    }
   }
 
   await db.prepare(
     "INSERT INTO sub_account_events (sub_account_address, event_type, current_balance, target_top_up, timestamp, details) VALUES (?, ?, ?, ?, ?, ?)"
   ).bind(
-    subAccountAddress,
+    owner,
     "TopUpReceived",
-    String(amount ?? "0"),
-    "0",
+    // The callback carries the refill amount, not the resulting balance.
+    null,
+    String(parsedAmount),
     now,
     eventData ? JSON.stringify(eventData) : null
   ).run();
 
-  return { success: true, requestId, amount: String(amount ?? "0"), timestamp: now };
+  return { success: true, requestId, amount: String(parsedAmount), timestamp: now };
 }

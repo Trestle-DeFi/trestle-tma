@@ -1,14 +1,17 @@
 {
   "network": "baseSepolia",
   "contract": "TrestleMainVault",
-  "address": "0xbF649Fdf17203ad9432d25EEDF277B85b854F36f",
+  "address": "0x2B7d4Ad5507ac79Ddc818e16549Fb4877c63760a",
   "deployer": "0x9280b24542a52cEE54a78dB65A497D8BeC4BAB94",
   "callbackProxy": "0x476F44b11F5C942c58f4c8E3d0300E5710743585",
-  "reactiveSender": "0x93b1152F710d325154bF7A095c7509DA173DA25F",
+  "reactiveSender": "0x6A08C1eE8102B41935a758b5E3093b075113E615",
+  "originChainId": "1301",
   "constructorArgs": [
     "0x476F44b11F5C942c58f4c8E3d0300E5710743585",
-    "0x93b1152F710d325154bF7A095c7509DA173DA25F"
+    "0x6A08C1eE8102B41935a758b5E3093b075113E615",
+    "1301"
   ],
-  "timestamp": "2026-11-26T15:19:24.431Z",
-  "txHash": "0x5b099cac11b2960acdc5c66b0933a908a0b5b84d8987df5107bb335a75449ca8"
+  "timestamp": "2026-12-01T01:33:49.770Z",
+  "txHash": "0x26db360b508f6150f11e16a1fca7d0125fcd08089ef2bdb7ef9adfca6c516ffa",
+  "legacyVault": "0x33F04DEa7F26a7Ef5FEE9dBDbA8751CEC60bB213"
 }

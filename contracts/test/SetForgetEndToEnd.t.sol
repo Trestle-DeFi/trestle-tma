@@ -13,6 +13,28 @@ import {TrestleReactiveGuard} from "../src/TrestleReactiveGuard.sol";
 import {CCIPTypes} from "../src/TrestleBridgeInterfaces.sol";
 import {MockToken, MockWETH, MockV3Pool, MockCCIPRouter, MockReactiveSystem} from "./mocks/SetForgetMocks.sol";
 
+/// @notice Minimal mock of the Reactive callback proxy that accepts
+/// depositTo calls for the callback-fee reserve.
+contract MockCallbackProxy is IPayable {
+    mapping(address => uint256) public reserves;
+    mapping(address => uint256) public debts;
+
+    receive() external payable {
+        reserves[msg.sender] += msg.value;
+    }
+
+    // IPayable requires a payable fallback.
+    fallback() external payable {}
+
+    function depositTo(address contract_) external payable {
+        reserves[contract_] += msg.value;
+    }
+
+    function debt(address contract_) external view override returns (uint256) {
+        return debts[contract_];
+    }
+}
+
 /// @title Set & Forget — the whole cross-chain auto-topup, end to end
 /// @notice Drives the complete flow for TWO independent users with different
 /// thresholds, targets and cooldowns, and proves that:
@@ -28,6 +50,7 @@ contract SetForgetEndToEndTest is Test {
     uint256 constant ORIGIN_CHAIN_ID = 1301;
     uint256 constant LOW_BALANCE_TOPIC = uint256(keccak256("LowBalanceDetected(address,uint256,uint256,uint64)"));
     uint256 constant NETWORK_FEE = 1e14;
+    uint256 constant CALLBACK_FEE_RESERVE = 5_000_000_000_000_000; // 0.005 ETH
 
     // Unichain Sepolia
     TrestleSubAccount public registry;
@@ -47,7 +70,7 @@ contract SetForgetEndToEndTest is Test {
     MockReactiveSystem public system;
 
     address public protocolOwner = vm.addr(1);
-    address payable public callbackProxy = payable(vm.addr(2));
+    MockCallbackProxy public callbackProxy;
     address public userA = vm.addr(10);
     address public userB = vm.addr(11);
     address public recipient = vm.addr(12);
@@ -71,10 +94,12 @@ contract SetForgetEndToEndTest is Test {
         vm.etch(SYSTEM_ADDRESS, address(systemImpl).code);
         system = MockReactiveSystem(SYSTEM_ADDRESS);
 
+        callbackProxy = new MockCallbackProxy();
+
         vm.startPrank(protocolOwner);
         registry = new TrestleSubAccount();
         guard = new TrestleReactiveGuard(ORIGIN_CHAIN_ID, address(registry), LOW_BALANCE_TOPIC);
-        vault = new TrestleMainVault(IPayable(callbackProxy), address(guard));
+        vault = new TrestleMainVault(IPayable(payable(address(callbackProxy))), address(guard), ORIGIN_CHAIN_ID);
         bridge = new TrestleCCIPBridge(
             address(vault),
             address(router),
@@ -184,18 +209,24 @@ contract SetForgetEndToEndTest is Test {
     /// @dev Plays the cross-chain callback: the vault releases the top-up
     /// from the requesting user's reserve and the bridge dispatches it.
     function _deliverCallback() internal {
-        (
-            address injected,
-            bytes32 requestId,
-            address user,
-            uint256 amount,
-            uint256 timestamp,
-            uint64 sequence
-        ) = abi.decode(system.requestedPayload(), (address, bytes32, address, uint256, uint256, uint64));
+        (address injected, bytes32 requestId, address user, uint256 amount, uint256 timestamp, uint64 sequence) =
+            _decodeReleasePayload(system.requestedPayload());
         require(injected == address(0), "unexpected injected sender");
 
-        vm.prank(callbackProxy);
+        vm.prank(address(callbackProxy));
         vault.releaseTopup(address(guard), requestId, user, amount, timestamp, sequence);
+    }
+
+    function _decodeReleasePayload(bytes memory payload)
+        internal
+        pure
+        returns (address, bytes32, address, uint256, uint256, uint64)
+    {
+        bytes memory arguments = new bytes(payload.length - 4);
+        for (uint256 i = 0; i < arguments.length; i++) {
+            arguments[i] = payload[i + 4];
+        }
+        return abi.decode(arguments, (address, bytes32, address, uint256, uint256, uint64));
     }
 
     /// @dev Plays CCIP delivery on the destination chain.
@@ -246,14 +277,22 @@ contract SetForgetEndToEndTest is Test {
         // User B spends 0.004 ETH: 0.005 -> 0.001, below its 0.002 threshold.
         _runAutoTopup(userB, 4e15, 1);
 
-        // Each user is refilled to ITS OWN target.
-        assertEq(registry.getVirtualBalance(userA), 1e16);
-        assertEq(registry.getVirtualBalance(userB), 8e15);
+        // Each user is refilled to AT LEAST its own target. The user is
+        // credited with the whole round-trip output, which is the requested
+        // amount plus the 1% bridge buffer: the buffer covers the round
+        // trip, and whatever the destination market returns beyond the
+        // request belongs to the user instead of being stranded in the
+        // receiver.
+        assertEq(registry.getVirtualBalance(userA), 10.06e15);
+        assertEq(registry.getVirtualBalance(userB), 8.07e15);
+        assertGe(registry.getVirtualBalance(userA), 1e16);
+        assertGe(registry.getVirtualBalance(userB), 8e15);
 
         // Each user's reserve paid for ITS OWN refill, including the 1%
-        // bridge buffer and the cross-chain network fee.
-        uint256 fundingA = (6e15 * 10_100) / 10_000 + NETWORK_FEE;
-        uint256 fundingB = (7e15 * 10_100) / 10_000 + NETWORK_FEE;
+        // bridge buffer, the cross-chain network fee, AND the callback-fee
+        // reserve deposited at the Reactive proxy.
+        uint256 fundingA = (6e15 * 10_100) / 10_000 + NETWORK_FEE + CALLBACK_FEE_RESERVE;
+        uint256 fundingB = (7e15 * 10_100) / 10_000 + NETWORK_FEE + CALLBACK_FEE_RESERVE;
         assertEq(vault.balances(userA), 1e18 - fundingA);
         assertEq(vault.balances(userB), 5e17 - fundingB);
 
@@ -261,9 +300,7 @@ contract SetForgetEndToEndTest is Test {
         assertEq(protocolOwner.balance, 10 ether);
         assertEq(address(bridge).balance, 0);
         assertEq(address(vault).balance, vault.balances(userA) + vault.balances(userB));
-        assertEq(
-            address(registry).balance, registry.getVirtualBalance(userA) + registry.getVirtualBalance(userB)
-        );
+        assertEq(address(registry).balance, registry.getVirtualBalance(userA) + registry.getVirtualBalance(userB));
     }
 
     /// @dev One user's refill never lands in, or is paid for by, the other.
@@ -338,9 +375,10 @@ contract SetForgetEndToEndTest is Test {
         // The refill now uses the NEW threshold and the NEW target:
         // 0.006 - 0.004 spend = 0.002 left, refilled to 0.009.
         _runAutoTopup(userA, 4e15, 0);
-        assertEq(registry.getVirtualBalance(userA), 9e15);
+        assertEq(registry.getVirtualBalance(userA), 9.07e15);
+        assertGe(registry.getVirtualBalance(userA), 9e15);
 
-        uint256 funding = (7e15 * 10_100) / 10_000 + NETWORK_FEE;
+        uint256 funding = (7e15 * 10_100) / 10_000 + NETWORK_FEE + CALLBACK_FEE_RESERVE;
         assertEq(vault.balances(userA), 1e18 - funding);
 
         // Inside the user's own 900 second guard cooldown, no second refill
@@ -373,7 +411,7 @@ contract SetForgetEndToEndTest is Test {
         _guardReacts(record);
         _deliverCallback();
         _deliverOverCcip();
-        assertEq(registry.getVirtualBalance(userA), 1e16);
+        assertEq(registry.getVirtualBalance(userA), 10.06e15);
     }
 
     /// @dev A user-chosen operator acts for the user and always debits the

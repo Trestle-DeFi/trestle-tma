@@ -1,0 +1,17 @@
+{
+  "network": "unichainSepolia",
+  "contract": "TrestleSuperBridgeSettler",
+  "address": "0xC878166Bc446cb6Db91Dc55e9CcD1405834bc06B",
+  "deployer": "0x9280b24542a52cEE54a78dB65A497D8BeC4BAB94",
+  "subAccount": "0x5c6F85EdcCC12E4B0c096bd002fD27699B7Ae740",
+  "sourceEscrow": "0x0000000000000000000000000000000000000000",
+  "sourceChainId": 84532,
+  "keeper": "0x9280b24542a52cEE54a78dB65A497D8BeC4BAB94",
+  "constructorArgs": [
+    "0x5c6F85EdcCC12E4B0c096bd002fD27699B7Ae740",
+    84532,
+    "0x9280b24542a52cEE54a78dB65A497D8BeC4BAB94"
+  ],
+  "timestamp": "2026-12-01T01:32:45.669Z",
+  "txHash": "0xeb69edeb27cc36fd57bf9aa9558735e68c2229c523436c5e8100b7ce482e1861"
+}

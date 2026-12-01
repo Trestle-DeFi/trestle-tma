@@ -1,13 +1,28 @@
 import { VAULT_API_BASE } from "../config/contracts";
+import { resolveAuthHeaders } from "./pluginAuth";
+import { PluginApiError } from "./plugin";
 
 async function vaultApi<T = any>(path: string, opts?: RequestInit): Promise<T> {
+  // The mutating vault routes act on a user's own balances and can sign a
+  // settlement voucher, so they need the same wallet assertion as the plugin
+  // routes. The read-only routes simply ignore the headers.
+  const auth = await resolveAuthHeaders(VAULT_API_BASE);
+
   const r = await fetch(`${VAULT_API_BASE}${path}`, {
-    headers: { "Content-Type": "application/json" },
     ...opts,
+    headers: {
+      "Content-Type": "application/json",
+      ...(auth ?? {}),
+      ...(opts?.headers ?? {}),
+    },
   });
   if (!r.ok) {
     const e = await r.json().catch(() => ({ error: r.statusText }));
-    throw new Error(e.error || r.statusText);
+    const message =
+      r.status === 401 && !auth
+        ? "Connect your wallet to use the vault."
+        : e.error || r.statusText;
+    throw new PluginApiError(message, r.status);
   }
   return r.json();
 }

@@ -134,7 +134,14 @@ export function validateSettings(
   if (targetWei <= thresholdWei) {
     return 'Target must be greater than threshold';
   }
-  if (!Number.isFinite(cooldown) || cooldown < bounds.minCooldownSeconds) {
+  if (!Number.isFinite(cooldown) || !Number.isInteger(cooldown)) {
+    // The contract stores the cooldown in a uint64, and the worker rejects a
+    // fractional value outright. A fractional cooldown used to be floored on
+    // chain and then refused by the worker, so the save failed even though
+    // the chain had changed.
+    return 'Cooldown must be a whole number of seconds';
+  }
+  if (cooldown < bounds.minCooldownSeconds) {
     return `Cooldown must be at least ${bounds.minCooldownSeconds} seconds`;
   }
   if (!Number.isInteger(maxDaily) || maxDaily < 1 || maxDaily > bounds.maxDaily) {

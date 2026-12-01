@@ -11,97 +11,128 @@ import {
   saveUserPreferences,
   getUserConfigurationHistory,
   resolveBounds,
+  ValidationError,
 } from "./subAccountWorker.js";
 import {
   getReactiveStatus,
   persistSubscription,
   listSubscriptions,
   readOnChainSubscription,
+  readGuardMaxDailyLimit,
   processReactiveCallback,
   LOW_BALANCE_TOPIC,
 } from "./reactiveWorker.js";
 import { writeLog } from "../../log.js";
 import { withPluginSchema } from "./schema.js";
-
-async function verifyTelegramInitData(initData, botToken) {
-  if (!initData || !botToken) return null;
-  const params = new URLSearchParams(initData);
-  const hash = params.get("hash");
-  if (!hash) return null;
-  params.delete("hash");
-  const dataCheckString = [...params.entries()]
-    .sort(([a], [b]) => (a < b ? -1 : 1))
-    .map(([k, v]) => `${k}=${v}`)
-    .join("\n");
-  const encoder = new TextEncoder();
-  const secretKey = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode("WebAppData"),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const secret = await crypto.subtle.sign("HMAC", secretKey, encoder.encode(botToken));
-  const key = await crypto.subtle.importKey("raw", secret, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const sig = await crypto.subtle.sign("HMAC", key, encoder.encode(dataCheckString));
-  const hex = [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
-  if (hex !== hash) return null;
-  const userRaw = params.get("user");
-  if (!userRaw) return null;
-  try {
-    return JSON.parse(userRaw);
-  } catch {
-    return null;
-  }
-}
-
+import { walletAuthMiddleware, authorizedAddress, normalizeAddress } from "./auth.js";
 
 const app = new Hono();
 
-app.use("*", cors());
+// The plugin API is a public web API, but it is not a public *data* API: every
+// route below scopes its data to the authenticated wallet. The CORS allowlist
+// therefore lists the surfaces the TMA is served from — a wildcard would let
+// any site on the internet read the API from a victim's browser.
+const ALLOWED_ORIGINS = [
+  "https://tma.trestle.website",
+  "https://vault.trestle.website",
+  "http://localhost:5173",
+  "http://127.0.0.1:5173",
+];
+app.use("*", cors({
+  origin: (origin) => (ALLOWED_ORIGINS.includes(origin) ? origin : null),
+  allowHeaders: ["Content-Type", "X-Trestle-Address", "X-Trestle-Signature", "X-Trestle-Timestamp", "X-Trestle-Uri", "X-Reactive-Callback-Secret"],
+  allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+}));
 
-// Simple per-IP rate limiter for configuration endpoints (best-effort, per-isolate).
-const rateBuckets = new Map();
-app.use("/api/plugins/set-forget/configuration/*", async (c, next) => {
-  const ip = c.req.header("CF-Connecting-IP") || c.req.header("x-forwarded-for") || "unknown";
-  const now = Date.now();
-  const windowMs = 60_000;
-  const max = 60;
-  const bucket = rateBuckets.get(ip) || { count: 0, reset: now + windowMs };
-  if (now > bucket.reset) {
-    bucket.count = 0;
-    bucket.reset = now + windowMs;
-  }
-  bucket.count += 1;
-  rateBuckets.set(ip, bucket);
-  if (bucket.count > max) {
-    return c.json({ error: "Too many requests" }, 429);
-  }
-  await next();
-});
-
-// Auth middleware for per-user configuration routes: verify Telegram initData
-// and derive identity from it (never trust a client-supplied address).
-app.use("/api/plugins/set-forget/configuration/*", async (c, next) => {
-  // In dev/CI environments without a bot token configured, skip auth so local
-  // integration tests can exercise the routes. Production always sets the token.
-  if (!c.env.TELEGRAM_BOT_TOKEN) {
-    c.set("user", { id: "dev" });
+// Simple per-IP rate limiter (best-effort, per-isolate).
+//
+// Each limiter owns its own bucket map: sharing one map across limiters
+// would let traffic on one route exhaust the budget of an unrelated route.
+function rateLimit(windowMs, max) {
+  const buckets = new Map();
+  return async (c, next) => {
+    const ip = c.req.header("CF-Connecting-IP") || c.req.header("x-forwarded-for") || "unknown";
+    const now = Date.now();
+    const bucket = buckets.get(ip) || { count: 0, reset: now + windowMs };
+    if (now > bucket.reset) {
+      bucket.count = 0;
+      bucket.reset = now + windowMs;
+    }
+    bucket.count += 1;
+    buckets.set(ip, bucket);
+    if (bucket.count > max) {
+      return c.json({ error: "Too many requests" }, 429);
+    }
     await next();
-    return;
-  }
-  const initData =
-    c.req.header("X-Telegram-Init-Data") || c.req.query("initData");
-  const user = await verifyTelegramInitData(initData, c.env.TELEGRAM_BOT_TOKEN);
-  if (!user || !user.id) {
-    return c.json({ error: "Unauthorized" }, 401);
-  }
-  c.set("user", user);
-  await next();
-});
+  };
+}
+
+// Reads are cheap but still bounded; writes get a much smaller budget.
+app.use("/api/plugins/set-forget/configuration/*", rateLimit(60_000, 60));
+app.use("/api/plugins/set-forget/subaccounts", rateLimit(60_000, 60));
+app.use("/api/plugins/set-forget/subaccounts/*", rateLimit(60_000, 60));
+app.use("/api/plugins/set-forget/reactive/subscription", rateLimit(60_000, 30));
+app.use("/api/plugins/set-forget/reactive/callback", rateLimit(60_000, 30));
+
+// Every per-user route requires a signed assertion from the wallet that owns
+// the data. The identity is the recovered address, never the request body.
+const requireWallet = walletAuthMiddleware();
+app.use("/api/plugins/set-forget/subaccounts", requireWallet);
+app.use("/api/plugins/set-forget/subaccounts/*", requireWallet);
+app.use("/api/plugins/set-forget/configuration/*", requireWallet);
+app.use("/api/plugins/set-forget/reactive/subscription", requireWallet);
+app.use("/api/plugins/set-forget/reactive/subscriptions", requireWallet);
+app.use("/api/plugins/set-forget/reactive/status", requireWallet);
 
 function ensureInitialized(env) {
   if (env.SIGNER_PRIVATE_KEY) initSubAccountSigner(env.SIGNER_PRIVATE_KEY);
+}
+
+/**
+ * Resolve the bounds a configuration has to satisfy.
+ *
+ * The configured bound is the deployment's effective cap. The live guard
+ * limit is checked as well, because the guard is what actually rejects an
+ * oversized daily cap on-chain — the mirror must never accept a value the
+ * chain would refuse.
+ */
+async function effectiveBounds(env) {
+  const bounds = resolveBounds(env);
+  try {
+    const live = await readGuardMaxDailyLimit(env);
+    if (live > 0) {
+      bounds.maxDaily = Math.min(bounds.maxDaily, live);
+    }
+  } catch {
+    // The Lasna RPC is unreachable: fall back to the configured bound.
+  }
+  return bounds;
+}
+
+/**
+ * Map an exception onto an HTTP status and a message that is safe to return.
+ * Internal details (SQL text, stack traces) only ever go to the log.
+ */
+function failure(c, e, source, user) {
+  const status =
+    e instanceof ValidationError || e.code === "INVALID_CONFIG" ? 400
+    : e.code === "NOT_FOUND" ? 404
+    : e.code === "CONFLICT" ? 409
+    : e.code === "FORBIDDEN" ? 403
+    : 500;
+
+  writeLog(c.env.DB, {
+    message: e.message,
+    source,
+    user: user ?? "unknown",
+  }).catch(() => {});
+
+  const message =
+    status === 500
+      ? "Internal server error"
+      : e.message;
+
+  return c.json({ error: message }, status);
 }
 
 // Sub-Account API endpoints
@@ -115,97 +146,95 @@ app.post("/api/plugins/set-forget/subaccounts", async (c) => {
       return c.json({ error: "address and mainVault are required" }, 400);
     }
 
+    // The row belongs to the authenticated wallet, whatever the body claims.
+    const owner = authorizedAddress(c, address);
+    if (!owner) {
+      return c.json({ error: "address does not match the authenticated wallet" }, 403);
+    }
+
+    const vaultRef = normalizeAddress(mainVault);
+    if (!vaultRef) {
+      return c.json({ error: "mainVault must be a valid address" }, 400);
+    }
+
     const subAccount = await createSubAccount(
       c.env.DB,
-      address,
-      mainVault,
+      owner,
+      vaultRef,
       config,
-      resolveBounds(c.env)
+      await effectiveBounds(c.env)
     );
 
     return c.json(subAccount);
   } catch (e) {
-    await writeLog(c.env.DB, {
-      message: e.message,
-      source: "create-subaccount",
-      user: "unknown"
-    });
-    return c.json({ error: e.message }, e.code === "INVALID_CONFIG" ? 400 : 500);
+    return failure(c, e, "create-subaccount");
   }
 });
 
 app.get("/api/plugins/set-forget/subaccounts", async (c) => {
   try {
     ensureInitialized(c.env);
-    const subAccounts = await listSubAccounts(c.env.DB);
+    const owner = c.get("address");
+    const subAccounts = await listSubAccounts(c.env.DB, owner);
     return c.json({ subaccounts: subAccounts });
   } catch (e) {
-    await writeLog(c.env.DB, {
-      message: e.message,
-      source: "list-subaccounts"
-    });
-    return c.json({ error: e.message }, 500);
+    return failure(c, e, "list-subaccounts");
   }
 });
 
 app.get("/api/plugins/set-forget/subaccounts/:address", async (c) => {
   try {
     ensureInitialized(c.env);
-    const address = c.req.param("address");
-    const subAccount = await getSubAccount(c.env.DB, address);
-    
+    const owner = authorizedAddress(c, c.req.param("address"));
+    if (!owner) {
+      return c.json({ error: "address does not match the authenticated wallet" }, 403);
+    }
+
+    const subAccount = await getSubAccount(c.env.DB, owner);
     if (!subAccount) {
       return c.json({ error: "Sub-account not found" }, 404);
     }
-    
+
     return c.json(subAccount);
   } catch (e) {
-    await writeLog(c.env.DB, { 
-      message: e.message, 
-      source: "get-subaccount", 
-      user: c.req.param("address") 
-    });
-    return c.json({ error: e.message }, 500);
+    return failure(c, e, "get-subaccount", c.req.param("address"));
   }
 });
 
 app.put("/api/plugins/set-forget/subaccounts/:address", async (c) => {
   try {
     ensureInitialized(c.env);
-    const address = c.req.param("address");
+    const owner = authorizedAddress(c, c.req.param("address"));
+    if (!owner) {
+      return c.json({ error: "address does not match the authenticated wallet" }, 403);
+    }
+
     const updates = await c.req.json();
-    
     const subAccount = await updateSubAccount(
-      c.env.DB, 
-      address, 
+      c.env.DB,
+      owner,
       updates,
-      resolveBounds(c.env)
+      await effectiveBounds(c.env)
     );
-    
+
     return c.json(subAccount);
   } catch (e) {
-    await writeLog(c.env.DB, { 
-      message: e.message, 
-      source: "update-subaccount", 
-      user: c.req.param("address") 
-    });
-    return c.json({ error: e.message }, e.code === "INVALID_CONFIG" ? 400 : 500);
+    return failure(c, e, "update-subaccount", c.req.param("address"));
   }
 });
 
 app.delete("/api/plugins/set-forget/subaccounts/:address", async (c) => {
   try {
     ensureInitialized(c.env);
-    const address = c.req.param("address");
-    await deleteSubAccount(c.env.DB, address);
+    const owner = authorizedAddress(c, c.req.param("address"));
+    if (!owner) {
+      return c.json({ error: "address does not match the authenticated wallet" }, 403);
+    }
+
+    await deleteSubAccount(c.env.DB, owner);
     return c.json({ success: true });
   } catch (e) {
-    await writeLog(c.env.DB, { 
-      message: e.message, 
-      source: "delete-subaccount", 
-      user: c.req.param("address") 
-    });
-    return c.json({ error: e.message }, 500);
+    return failure(c, e, "delete-subaccount", c.req.param("address"));
   }
 });
 
@@ -213,61 +242,49 @@ app.delete("/api/plugins/set-forget/subaccounts/:address", async (c) => {
 
 app.get("/api/plugins/set-forget/configuration/preferences", async (c) => {
   try {
-    const address = c.env.TELEGRAM_BOT_TOKEN
-      ? String(c.get("user").id)
-      : (c.req.query("address") || String(c.get("user").id));
+    const owner = c.get("address");
     const preferences = await withPluginSchema(c.env.DB, () =>
-      getUserPreferences(c.env.DB, address)
+      getUserPreferences(c.env.DB, owner)
     );
     return c.json({ preferences });
   } catch (e) {
-    await writeLog(c.env.DB, {
-      message: e.message,
-      source: "get-preferences",
-    });
-    return c.json({ error: e.message }, 500);
+    return failure(c, e, "get-preferences");
   }
 });
 
 app.put("/api/plugins/set-forget/configuration/preferences", async (c) => {
   try {
     const body = await c.req.json();
-    const { ...preferences } = body;
-    const userAddress = c.env.TELEGRAM_BOT_TOKEN
-      ? String(c.get("user").id)
-      : (body.userAddress || String(c.get("user").id));
+    const owner = c.get("address");
+    const { userAddress, ...preferences } = body;
+
+    // A client may send the address it believes it owns, but the row is always
+    // written for the authenticated wallet.
+    if (userAddress && normalizeAddress(userAddress) !== owner) {
+      return c.json({ error: "address does not match the authenticated wallet" }, 403);
+    }
 
     const saved = await withPluginSchema(c.env.DB, () =>
-      saveUserPreferences(c.env.DB, { ...preferences, userAddress })
+      saveUserPreferences(c.env.DB, { ...preferences, userAddress: owner })
     );
 
     return c.json({ preferences: saved });
   } catch (e) {
-    await writeLog(c.env.DB, {
-      message: e.message,
-      source: "save-preferences",
-      user: "unknown",
-    });
-    return c.json({ error: e.message }, e.code === "INVALID_CONFIG" ? 400 : 500);
+    return failure(c, e, "save-preferences");
   }
 });
 
 app.get("/api/plugins/set-forget/configuration/history", async (c) => {
   try {
-    const address = c.env.TELEGRAM_BOT_TOKEN
-      ? String(c.get("user").id)
-      : (c.req.query("address") || String(c.get("user").id));
-    const limit = Number(c.req.query("limit") || 50);
+    const owner = c.get("address");
+    const rawLimit = Number.parseInt(c.req.query("limit") || "50", 10);
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 1), 200) : 50;
     const history = await withPluginSchema(c.env.DB, () =>
-      getUserConfigurationHistory(c.env.DB, address, limit)
+      getUserConfigurationHistory(c.env.DB, owner, limit)
     );
     return c.json({ history });
   } catch (e) {
-    await writeLog(c.env.DB, {
-      message: e.message,
-      source: "get-configuration-history",
-    });
-    return c.json({ error: e.message }, 500);
+    return failure(c, e, "get-configuration-history");
   }
 });
 
@@ -287,11 +304,12 @@ app.post("/api/plugins/set-forget/reactive/subscription", async (c) => {
     const body = await c.req.json();
     const { subAccountAddress, callbackUrl } = body;
 
-    if (!subAccountAddress) {
-      return c.json({ error: "subAccountAddress is required" }, 400);
+    const owner = authorizedAddress(c, subAccountAddress);
+    if (!owner) {
+      return c.json({ error: "subAccountAddress does not match the authenticated wallet" }, 403);
     }
 
-    const subAccount = await getSubAccount(c.env.DB, subAccountAddress);
+    const subAccount = await getSubAccount(c.env.DB, owner);
     if (!subAccount) {
       return c.json({ error: "Sub-account not found" }, 404);
     }
@@ -300,27 +318,27 @@ app.post("/api/plugins/set-forget/reactive/subscription", async (c) => {
       callbackUrl || `${c.req.url.split("/api/")[0]}/api/plugins/set-forget/reactive/callback`;
 
     const subscription = await withPluginSchema(c.env.DB, () =>
-      persistSubscription(c.env.DB, subAccountAddress, resolvedCallbackUrl, LOW_BALANCE_TOPIC)
+      persistSubscription(c.env.DB, owner, resolvedCallbackUrl, LOW_BALANCE_TOPIC)
     );
 
     // Best-effort: surface the live on-chain subscription when the guard has one.
     let onChain = null;
     try {
-      onChain = await readOnChainSubscription(c.env, subAccountAddress);
+      onChain = await readOnChainSubscription(c.env, owner);
     } catch {
       onChain = null;
     }
 
     await writeLog(c.env.DB, {
       level: "info",
-      message: `Reactive subscription mirrored for ${subAccountAddress}`,
+      message: `Reactive subscription mirrored for ${owner}`,
       source: "create-subscription",
-      user: subAccountAddress,
+      user: owner,
     });
 
     return c.json({
       subscriptionId: subscription.id,
-      subAccountAddress,
+      subAccountAddress: owner,
       callbackUrl: resolvedCallbackUrl,
       lasnaTopic: subscription.lasnaTopic,
       isActive: subscription.isActive,
@@ -336,27 +354,19 @@ app.post("/api/plugins/set-forget/reactive/subscription", async (c) => {
       events: ["LowBalanceDetected"],
     });
   } catch (e) {
-    await writeLog(c.env.DB, {
-      message: e.message,
-      source: "create-subscription",
-      user: "unknown"
-    });
-    return c.json({ error: e.message }, 500);
+    return failure(c, e, "create-subscription");
   }
 });
 
 app.get("/api/plugins/set-forget/reactive/subscriptions", async (c) => {
   try {
+    const owner = c.get("address");
     const subscriptions = await withPluginSchema(c.env.DB, () =>
-      listSubscriptions(c.env.DB)
+      listSubscriptions(c.env.DB, owner)
     );
     return c.json({ subscriptions });
   } catch (e) {
-    await writeLog(c.env.DB, {
-      message: e.message,
-      source: "list-subscriptions"
-    });
-    return c.json({ error: e.message }, 500);
+    return failure(c, e, "list-subscriptions");
   }
 });
 
@@ -366,24 +376,35 @@ app.get("/api/plugins/set-forget/reactive/subscriptions", async (c) => {
  */
 app.get("/api/plugins/set-forget/reactive/status", async (c) => {
   try {
+    const owner = c.get("address");
     const status = await withPluginSchema(c.env.DB, () =>
-      getReactiveStatus(c.env.DB, c.env)
+      getReactiveStatus(c.env.DB, c.env, owner)
     );
     return c.json(status);
   } catch (e) {
-    await writeLog(c.env.DB, {
-      message: e.message,
-      source: "get-reactive-status"
-    });
-    return c.json({ error: e.message }, 500);
+    return failure(c, e, "get-reactive-status");
   }
 });
 
 /**
  * Callback receiver for the Reactive Network / MainVault top-up flow.
+ *
+ * The callback is delivered by a trusted relay, never by a browser, so it
+ * carries a shared secret. Without the secret configured the route refuses
+ * every request: an open callback endpoint lets anybody write settlement
+ * records for somebody else's sub-account.
  */
 app.post("/api/plugins/set-forget/reactive/callback", async (c) => {
   try {
+    const secret = c.env.REACTIVE_CALLBACK_SECRET;
+    if (!secret) {
+      return c.json({ error: "Callback authentication is not configured" }, 503);
+    }
+    const provided = c.req.header("X-Reactive-Callback-Secret");
+    if (!provided || provided !== secret) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+
     const body = await c.req.json();
     const { subAccountAddress, requestId, amount, eventData } = body;
 
@@ -391,20 +412,18 @@ app.post("/api/plugins/set-forget/reactive/callback", async (c) => {
       return c.json({ error: "subAccountAddress is required" }, 400);
     }
 
-    const result = await processReactiveCallback(c.env.DB, c.env, {
-      subAccountAddress,
-      requestId,
-      amount,
-      eventData,
-    });
+    const result = await withPluginSchema(c.env.DB, () =>
+      processReactiveCallback(c.env.DB, c.env, {
+        subAccountAddress,
+        requestId,
+        amount,
+        eventData,
+      })
+    );
 
     return c.json(result);
   } catch (e) {
-    await writeLog(c.env.DB, {
-      message: e.message,
-      source: "reactive-callback"
-    });
-    return c.json({ error: e.message }, 500);
+    return failure(c, e, "reactive-callback");
   }
 });
 

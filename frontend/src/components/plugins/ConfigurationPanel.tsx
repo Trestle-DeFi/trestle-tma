@@ -49,6 +49,7 @@ export const ConfigurationPanel: React.FC<ConfigurationPanelProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [warning, setWarning] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [onchainNote, setOnchainNote] = useState<string | null>(null);
 
@@ -149,12 +150,14 @@ export const ConfigurationPanel: React.FC<ConfigurationPanelProps> = ({
       return;
     }
 
-    const validationError = validateSettings({
+    const settings = {
       threshold,
       target,
       cooldown: Number(cooldown),
       maxDaily: Number(maxDaily),
-    }, bounds);
+    };
+
+    const validationError = validateSettings(settings, bounds);
     if (validationError) {
       setError(validationError);
       setSuccess(null);
@@ -165,6 +168,8 @@ export const ConfigurationPanel: React.FC<ConfigurationPanelProps> = ({
       setIsSaving(true);
       setError(null);
       setSuccess(null);
+      setWarning(null);
+      setOnchainNote(null);
 
       // ── 1. On-chain first ────────────────────────────────────────────────
       // The contracts are what actually drive the auto-topup, so the user's
@@ -178,9 +183,18 @@ export const ConfigurationPanel: React.FC<ConfigurationPanelProps> = ({
         console.error('Failed to read on-chain state, attempting the write anyway:', err);
         return null;
       });
+
       // Re-read the enforced limits so the save is validated against the
-      // deployment as it is right now.
-      setBounds(boundsFromChain(chainState?.limits));
+      // deployment as it is right now — the form may have been loaded with
+      // stale bounds.
+      const liveBounds = boundsFromChain(chainState?.limits);
+      setBounds(liveBounds);
+      const staleError = validateSettings(settings, liveBounds);
+      if (staleError) {
+        setError(staleError);
+        return;
+      }
+
       const dailyCap = Number(maxDaily);
 
       // Update the registry first. If the user has no sub-account yet the
@@ -222,15 +236,21 @@ export const ConfigurationPanel: React.FC<ConfigurationPanelProps> = ({
           // failure.
           if (!reason.includes('No change needed')) throw err;
         }
-      } else {
-        // No subscription yet (or the chain could not be read): register and
+      } else if (chainState) {
+        // The chain was readable and reports no subscription yet: register and
         // open one for the user.
         await subscribeSelf({ maxDaily: dailyCap, cooldown: Number(cooldown) });
+      } else {
+        // The chain could NOT be read, so the subscription state is unknown.
+        // Writing `isActive: true` here would silently resume a subscription
+        // the user paused, so the guard is left untouched.
+        console.warn('On-chain state unavailable — the guard subscription was left unchanged.');
       }
 
       // ── 2. Mirror into the worker's off-chain index ─────────────────────
-      // Create the sub-account; if it already exists the worker rejects the
-      // POST and the same values are written through the update route.
+      // The mirror is an index of what the chain already holds. If it fails
+      // the on-chain configuration is still live, so this is a warning and
+      // not a failed save.
       const subAccountData = {
         address: walletAddress,
         mainVault: SET_FORGET_CONTRACTS.mainVault.address,
@@ -240,19 +260,6 @@ export const ConfigurationPanel: React.FC<ConfigurationPanelProps> = ({
         maxDaily: Number(maxDaily),
       };
 
-      let subAccount;
-      try {
-        subAccount = await createSubAccount(subAccountData);
-      } catch {
-        subAccount = await updateSubAccount(walletAddress, {
-          threshold,
-          target,
-          cooldown: Number(cooldown),
-          maxDaily: Number(maxDaily),
-        });
-      }
-
-      // Save user preferences on the worker (per user, survives the browser)
       const userPrefs = {
         autoTopupEnabled,
         notificationsEnabled,
@@ -260,10 +267,39 @@ export const ConfigurationPanel: React.FC<ConfigurationPanelProps> = ({
         gasOptimization,
         lastUpdated: Date.now(),
       };
-      const savedPrefs = await savePreferences(walletAddress, userPrefs);
+
+      let savedPrefs: any = userPrefs;
+      let mirrorWarning: string | null = null;
+      try {
+        // Create the sub-account; if it already exists the worker rejects the
+        // POST and the same values are written through the update route.
+        try {
+          await createSubAccount(subAccountData);
+        } catch {
+          await updateSubAccount(walletAddress, {
+            threshold,
+            target,
+            cooldown: Number(cooldown),
+            maxDaily: Number(maxDaily),
+          });
+        }
+
+        // Save user preferences on the worker (per user, survives the browser)
+        savedPrefs = await savePreferences(walletAddress, userPrefs);
+      } catch (err: any) {
+        const message = err instanceof Error ? err.message : 'The worker index could not be updated';
+        mirrorWarning =
+          `Saved on-chain, but the worker index could not be updated: ${message}. ` +
+          'Your auto-topup is running with the on-chain values.';
+        setWarning(mirrorWarning);
+      }
 
       setSuccess('Configuration saved successfully');
-      setOnchainNote('Saved on-chain (Unichain registry, Base vault, Lasna guard) and mirrored to the worker index.');
+      setOnchainNote(
+        mirrorWarning
+          ? 'Saved on-chain (Unichain registry, Base vault, Lasna guard).'
+          : 'Saved on-chain (Unichain registry, Base vault, Lasna guard) and mirrored to the worker index.'
+      );
       onConfigurationChange?.(savedPrefs);
 
     } catch (err) {
@@ -322,6 +358,12 @@ export const ConfigurationPanel: React.FC<ConfigurationPanelProps> = ({
         {error && (
           <div className="mb-4 p-3 bg-red-50 border border-red-200 rounded-lg">
             <p className="text-sm text-red-600">{error}</p>
+          </div>
+        )}
+
+        {warning && (
+          <div className="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-lg">
+            <p className="text-sm text-amber-700">{warning}</p>
           </div>
         )}
         

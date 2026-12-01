@@ -14,6 +14,13 @@ interface ITopupBridge {
     function quoteFee() external view returns (uint256);
 }
 
+/// @notice Extended interface for the Reactive callback proxy, adding
+/// the depositTo function to fund callback-fee reserves.
+interface ICallbackProxy {
+    function depositTo(address contract_) external payable;
+    function debt(address contract_) external view returns (uint256);
+}
+
 /// @title Trestle Main Vault — per-user reserves
 /// @notice Custodies every user's own reserve. `address(this).balance` is
 /// the SUM of all users' deposits; the deployer contributes no capital and
@@ -33,6 +40,11 @@ contract TrestleMainVault is AbstractCallback, Ownable, ReentrancyGuard {
     mapping(address => uint256) public balances;
     mapping(bytes32 => TopUpRequest) public requests;
     mapping(address => bytes32[]) public subAccountRequests;
+    /// @notice Requests that were explicitly expired. The flag lives in its
+    /// own mapping so it is honoured even when the request record has not
+    /// been created yet — otherwise a request that was expired before it
+    /// existed could still be settled.
+    mapping(bytes32 => bool) public expiredRequests;
     /// @notice Protocol cap on a user's daily top-up requests. The owner may
     /// only LOWER a user's allowance through this mapping, never raise it.
     mapping(address => uint64) public subAccountDailyLimit;
@@ -47,7 +59,13 @@ contract TrestleMainVault is AbstractCallback, Ownable, ReentrancyGuard {
     uint64 public constant MAX_DAILY_REQUESTS_LIMIT = 100;
     uint256 public constant MIN_TOPUP_AMOUNT = 1e15;
     uint256 public constant BRIDGE_FUNDING_BUFFER_BPS = 100;
-    uint256 public constant ORIGIN_CHAIN_ID = 1301;
+
+    /// @notice The chain the sub-account registry lives on. It is part of
+    /// every request id, so the vault and the guard have to agree on it: it
+    /// used to be hard-coded here while the guard took it as a constructor
+    /// argument, and a mismatch made every callback revert with "Invalid
+    /// request ID" — a silent, total stop of the system.
+    uint256 public immutable originChainId;
 
     uint64 public defaultMaxDailyRequests = DEFAULT_MAX_DAILY_REQUESTS;
     /// @notice Hard ceiling on any user's daily request cap. The owner can
@@ -57,39 +75,56 @@ contract TrestleMainVault is AbstractCallback, Ownable, ReentrancyGuard {
     mapping(address => bool) public authorizedCallers;
     ITopupBridge public topupBridge;
 
+    /// @notice The vaults a reserve may be migrated from, and how much was
+    /// migrated from each of them.
+    mapping(address => bool) public migrationSources;
+    mapping(address => uint256) public migratedFrom;
+    /// @notice The total amount migrated in from previous vaults.
+    uint256 public totalMigrated;
+
+    /// @notice Reserve kept at the Reactive callback proxy to pay callback
+    /// fees without draining the vault's ETH. Funded from the user's reserve
+    /// at the time of the top-up.
+    uint256 public constant CALLBACK_FEE_RESERVE = 5_000_000_000_000_000; // 0.005 ETH
+
     event TopUpRequested(bytes32 indexed requestId, address indexed subAccount, uint256 amount);
     event TopUpReleased(bytes32 indexed requestId, address indexed subAccount, uint256 amount, bytes32 bridgeMessageId);
     event TopUpFailed(bytes32 indexed requestId, address indexed subAccount, string reason);
     event TopUpExpired(bytes32 indexed requestId, address indexed subAccount);
+    event TopUpRefunded(address indexed subAccount, uint256 amount, uint256 balance);
     event BridgeConfigured(address indexed bridge);
     event DailyRequestLimitUpdated(address indexed subAccount, uint64 limit);
     event ReserveDeposited(address indexed user, uint256 amount, uint256 balance);
     event ReserveWithdrawn(address indexed user, uint256 amount, uint256 balance);
+    event ReserveMigrated(address indexed user, address indexed sourceVault, uint256 amount, uint256 balance);
+    event MigrationSourceRegistered(address indexed sourceVault);
 
-    constructor(IPayable callbackProxy_, address reactiveSender_)
+    constructor(IPayable callbackProxy_, address reactiveSender_, uint256 originChainId_)
         payable
         AbstractCallback(callbackProxy_, reactiveSender_)
         Ownable(msg.sender)
     {
+        require(originChainId_ != 0, "Origin chain required");
+        originChainId = originChainId_;
         authorizedCallers[msg.sender] = true;
     }
 
     modifier validRequest(bytes32 requestId) {
         require(requests[requestId].settled == false, "Request settled");
-        require(requests[requestId].expired == false, "Request expired");
+        require(requests[requestId].expired == false && expiredRequests[requestId] == false, "Request expired");
         _;
     }
 
     /// @notice Records a top-up request. Callable by the reactive guard (an
     /// authorized caller) or by the user for their own sub-account, so a
     /// user can trigger a refill without any protocol owner transaction.
+    /// @dev The recorded amount is only a HINT. The amount the guard sends
+    /// with the callback is authoritative, so a recorded request can never
+    /// pin the amount and thereby brick the top-up it belongs to.
     function requestTopUp(address subAccount, uint64 sequence, uint256 amount) external {
-        require(
-            msg.sender == subAccount || authorizedCallers[msg.sender] || msg.sender == owner(), "Not authorized"
-        );
+        require(msg.sender == subAccount || authorizedCallers[msg.sender] || msg.sender == owner(), "Not authorized");
         require(amount >= MIN_TOPUP_AMOUNT, "Amount too small");
-        _consumeDailyRequest(subAccount);
-        bytes32 requestId = keccak256(abi.encode(ORIGIN_CHAIN_ID, subAccount, sequence));
+        bytes32 requestId = keccak256(abi.encode(originChainId, subAccount, sequence));
         require(requests[requestId].requestId == bytes32(0), "Request exists");
         requests[requestId] = TopUpRequest({
             requestId: requestId,
@@ -161,8 +196,14 @@ contract TrestleMainVault is AbstractCallback, Ownable, ReentrancyGuard {
         dailyRequestCount[subAccount]++;
     }
 
+    /// @notice Points the vault at the bridge that delivers top-ups.
+    /// @dev This can be called exactly ONCE. The bridge is deployed after the
+    /// vault (it pins the vault's address), so the address cannot be a
+    /// constructor argument — but it must never be re-pointed afterwards, or
+    /// the owner could route every user's reserve to a contract they control.
     function setTopupBridge(address bridge) external onlyOwner {
         require(bridge != address(0), "Bridge required");
+        require(address(topupBridge) == address(0), "Bridge already configured");
         topupBridge = ITopupBridge(bridge);
         emit BridgeConfigured(bridge);
     }
@@ -174,6 +215,40 @@ contract TrestleMainVault is AbstractCallback, Ownable, ReentrancyGuard {
         require(msg.value > 0, "Amount must be positive");
         balances[user] += msg.value;
         emit ReserveDeposited(user, msg.value, balances[user]);
+    }
+
+    /// @notice Credits a reserve that was migrated in from a previous vault.
+    /// @dev A previous vault sends a user's reserve to the user's OWN
+    /// address — `withdraw` pays `msg.sender` — so no contract can pull a
+    /// user's funds out of it on their behalf. The migration is therefore
+    /// two user transactions: the user withdraws from the old vault, and
+    /// then sends the ETH here. This function is the second half.
+    ///
+    /// It credits the caller and records where the reserve came from, so
+    /// the migration can be reconciled against what is left in the old
+    /// vault. The source is registered by the owner, so a user cannot claim
+    /// a provenance that never happened.
+    function migrateReserve(address sourceVault, uint256 amount) external payable {
+        require(msg.value == amount, "Value mismatch");
+        require(amount > 0, "Amount must be positive");
+        require(sourceVault != address(this), "Cannot migrate from itself");
+        require(migrationSources[sourceVault], "Unknown source vault");
+        balances[msg.sender] += amount;
+        totalMigrated += amount;
+        migratedFrom[sourceVault] += amount;
+        emit ReserveMigrated(msg.sender, sourceVault, amount, balances[msg.sender]);
+    }
+
+    /// @notice Registers a vault a reserve may be migrated from.
+    /// @dev Only metadata: the vault cannot verify where the ETH came from,
+    /// because it arrives as a plain transfer. Registering the source keeps
+    /// the migration ledger honest and lets the operator reconcile it.
+    function registerMigrationSource(address sourceVault) external onlyOwner {
+        require(sourceVault != address(0), "Source required");
+        require(sourceVault != address(this), "Cannot migrate from itself");
+        require(!migrationSources[sourceVault], "Already registered");
+        migrationSources[sourceVault] = true;
+        emit MigrationSourceRegistered(sourceVault);
     }
 
     /// @notice Plain ETH transfers credit the sender's own reserve.
@@ -204,12 +279,12 @@ contract TrestleMainVault is AbstractCallback, Ownable, ReentrancyGuard {
         uint256 amount,
         uint256 requestTimestamp,
         uint64 sequence
-    ) external payable onlyServiceProvider onlyCallbackSender(reactiveSender_) nonReentrant {
+    ) external payable onlyServiceProvider onlyCallbackSender(reactiveSender_) nonReentrant validRequest(requestId) {
         require(amount >= MIN_TOPUP_AMOUNT, "Amount too small");
         require(block.timestamp <= requestTimestamp + REQUEST_EXPIRY_TIME, "Request expired");
         require(address(topupBridge) != address(0), "Bridge not configured");
         require(subAccount != address(0), "Invalid sub-account");
-        require(requestId == keccak256(abi.encode(ORIGIN_CHAIN_ID, subAccount, sequence)), "Invalid request ID");
+        require(requestId == keccak256(abi.encode(originChainId, subAccount, sequence)), "Invalid request ID");
 
         // Any native value forwarded with the callback is credited to the
         // requesting user so the vault stays fully accounted for.
@@ -230,7 +305,6 @@ contract TrestleMainVault is AbstractCallback, Ownable, ReentrancyGuard {
 
         TopUpRequest storage request = requests[requestId];
         if (request.requestId == bytes32(0)) {
-            _consumeDailyRequest(subAccount);
             requests[requestId] = TopUpRequest({
                 requestId: requestId,
                 subAccount: subAccount,
@@ -241,30 +315,89 @@ contract TrestleMainVault is AbstractCallback, Ownable, ReentrancyGuard {
             });
             subAccountRequests[subAccount].push(requestId);
         } else {
-            require(!request.settled, "Request settled");
-            require(!request.expired, "Request expired");
             require(request.subAccount == subAccount, "Sub-account mismatch");
-            require(request.amount == amount, "Amount mismatch");
         }
+
+        // The daily allowance is consumed HERE, where the user's reserve is
+        // actually spent. Recording a request no longer burns it, so a
+        // request that is never released cannot exhaust the user's daily
+        // allowance.
+        _consumeDailyRequest(subAccount);
+
+        // The amount the callback carries is authoritative. A request that
+        // was recorded earlier is only a hint: it may never pin the amount,
+        // because a pinned amount made the callback revert with "Amount
+        // mismatch" and destroyed the user's top-up for that cycle.
+        request.amount = amount;
 
         // The 1% bridge buffer covers the ETH->USDC->ETH round trip, and the
         // quoted CCIP fee covers the network cost. Both are debited from the
         // user's own reserve rather than from a shared pool that the owner
         // would have to keep topped up.
-        balances[subAccount] -= fundingAmount;
+        //
+        // Additionally, a callback-fee reserve is deposited at the Reactive
+        // proxy so the post-callback charge (_charge) deducts from the reserve
+        // instead of calling the vault's pay() — which would send ETH from the
+        // vault without debiting any user's balance.
+        uint256 totalFunding = fundingAmount + CALLBACK_FEE_RESERVE;
+        require(balances[subAccount] >= totalFunding, "Insufficient user balance");
+        require(address(this).balance >= totalFunding, "Insufficient vault balance");
+        balances[subAccount] -= totalFunding;
+
+        // Fund the callback-fee reserve at the proxy. This is a one-way
+        // deposit: the proxy has no reserve-withdrawal function, so the
+        // reserve becomes a bounded, non-reclaimable float. The amount is
+        // small (0.005 ETH) and the alternative — the vault leaking ETH on
+        // every callback — is strictly worse.
+        ICallbackProxy(payable(_SERVICE_PROVIDER)).depositTo{value: CALLBACK_FEE_RESERVE}(address(this));
 
         bytes32 bridgeMessageId = topupBridge.sendTopup{value: fundingAmount}(requestId, subAccount, amount);
         requests[requestId].settled = true;
         emit TopUpReleased(requestId, subAccount, amount, bridgeMessageId);
     }
 
+    /// @notice Puts a top-up that was not delivered back into the user's own
+    /// reserve.
+    /// @dev A bridge that settles off-chain cannot unwind the user's debit
+    /// with a revert, so it reports the shortfall here instead. Only the
+    /// configured bridge may call this, and it can only credit the user the
+    /// top-up was for: the amount is the bridge's own accounting of what did
+    /// not arrive, and the user it is credited to is the one the bridge
+    /// escrowed for.
+    ///
+    /// The ETH comes back with the call, so the reserve this credits is
+    /// always backed by the vault's own balance: crediting a reserve without
+    /// the ETH would make the vault's balances promise more than it holds
+    /// and would eat into other users' reserves on the next withdrawal.
+    function creditTopupRefund(address subAccount, uint256 amount) external payable {
+        require(msg.sender == address(topupBridge) && address(topupBridge) != address(0), "Only bridge");
+        require(subAccount != address(0), "Invalid sub-account");
+        require(amount > 0, "Amount must be positive");
+        require(msg.value == amount, "Value mismatch");
+        balances[subAccount] += amount;
+        emit TopUpRefunded(subAccount, amount, balances[subAccount]);
+    }
+
     /// @notice Marks a request as expired so it can no longer be settled.
-    /// The owner may expire any request; a user may expire their own.
+    /// @dev A user may expire their own request at any time. The protocol
+    /// owner may only expire a request that is already past its expiry
+    /// window: expiring a fresh request destroyed the user's top-up for that
+    /// cycle, because the guard has already consumed the event and the daily
+    /// allowance by then.
     function expireRequest(bytes32 requestId) external {
-        require(msg.sender == owner() || msg.sender == requests[requestId].subAccount, "Not authorized");
-        require(!requests[requestId].settled, "Request already settled");
-        requests[requestId].expired = true;
-        emit TopUpExpired(requestId, requests[requestId].subAccount);
+        TopUpRequest storage request = requests[requestId];
+        bool isRequestOwner = request.subAccount != address(0) && msg.sender == request.subAccount;
+        if (!isRequestOwner) {
+            require(msg.sender == owner(), "Not authorized");
+            require(request.requestId != bytes32(0), "Unknown request");
+            require(block.timestamp > request.timestamp + REQUEST_EXPIRY_TIME, "Request not expired yet");
+        }
+        require(!request.settled, "Request already settled");
+        // The flag is kept in its own mapping as well, so it is honoured even
+        // when the request record has not been created yet.
+        expiredRequests[requestId] = true;
+        request.expired = true;
+        emit TopUpExpired(requestId, request.subAccount);
     }
 
     function setAuthorizedCaller(address caller, bool authorized) external onlyOwner {
@@ -277,7 +410,7 @@ contract TrestleMainVault is AbstractCallback, Ownable, ReentrancyGuard {
 
     function getRequestStatus(bytes32 requestId) external view returns (bool settled, bool expired, uint256 amount) {
         TopUpRequest storage request = requests[requestId];
-        return (request.settled, request.expired, request.amount);
+        return (request.settled, request.expired || expiredRequests[requestId], request.amount);
     }
 
     function getSubAccountRequests(address subAccount) external view returns (bytes32[] memory) {

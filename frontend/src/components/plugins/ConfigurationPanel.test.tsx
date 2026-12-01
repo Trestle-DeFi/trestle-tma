@@ -253,7 +253,7 @@ describe("ConfigurationPanel", () => {
     );
   });
 
-  it("surfaces the error message when saving fails", async () => {
+  it("warns instead of failing when only the worker mirror fails", async () => {
     const user = userEvent.setup();
     mockAccountState.address = WALLET;
     mockPluginApi.mockImplementation((path: string, opts?: RequestInit) => {
@@ -268,8 +268,36 @@ describe("ConfigurationPanel", () => {
 
     await user.click(screen.getByText("Save Configuration"));
 
+    // The contracts were written, so the save succeeded. Only the off-chain
+    // index is out of date, which is a warning and not a failed save.
     await waitFor(() => {
-      expect(screen.getByText("boom")).toBeInTheDocument();
+      expect(
+        screen.getByText(/Saved on-chain, but the worker index could not be updated/i),
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByText("Configuration saved successfully")).toBeInTheDocument();
+    expect(screen.queryByText("boom")).not.toBeInTheDocument();
+  });
+
+  it("surfaces the error message when the on-chain write fails", async () => {
+    const user = userEvent.setup();
+    mockAccountState.address = WALLET;
+    mockPluginApi.mockResolvedValue([]);
+    mockOnchain.updateSubAccountConfig.mockRejectedValue(
+      new Error("chain is down"),
+    );
+    // The registry has no sub-account yet, so the panel falls back to
+    // creating one — which also fails.
+    mockOnchain.createSubAccount.mockRejectedValue(new Error("chain is down"));
+
+    render(<ConfigurationPanel />);
+
+    await flush();
+
+    await user.click(screen.getByText("Save Configuration"));
+
+    await waitFor(() => {
+      expect(screen.getByText("chain is down")).toBeInTheDocument();
     });
     expect(screen.queryByText("Configuration saved successfully")).not.toBeInTheDocument();
   });

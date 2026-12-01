@@ -24,22 +24,39 @@ contract TrestleCCIPBridge is Ownable, ReentrancyGuard {
     /// slippage guard against a manipulated or empty pool, not a price feed:
     /// the owner can lower it when the source market trades below the floor.
     uint256 public minUsdcPerEth = 1_000e6;
+    /// @notice Protocol floor for `minUsdcPerEth`. The owner may lower the
+    /// floor to follow the market, but never below this value: without a
+    /// floor the owner could set the guard to 1 wei and swap the user's ETH
+    /// at any price. A production deployment still needs a TWAP or oracle
+    /// instead of a constant.
+    uint256 public constant MIN_USDC_PER_ETH_FLOOR = 10e6;
     /// @dev Uniswap V3's maximum sqrt price. A swap that takes token1 in
     /// (zeroForOne = false) must be bounded below it, and a zero price limit
     /// is rejected by the pool with "SPL".
     uint160 private constant MAX_SQRT_RATIO = 1461446703485210103287273052203988822378723970342;
 
-    address public vault;
+    /// @notice The vault allowed to request a top-up. IMMUTABLE: when this
+    /// was a settable slot, the owner could repoint it at a contract they
+    /// control and drain every user's reserve through it.
+    address public immutable vault;
+    /// @notice The receiver the CCIP message is addressed to. It can be
+    /// configured exactly ONCE and never changed afterwards: the receiver is
+    /// deployed after this bridge (it pins this bridge's address), so the
+    /// address cannot be a constructor argument.
     address public destinationReceiver;
-    /// @notice Optional emergency buffer that covers a CCIP fee drifting above
-    /// the quote. It is NOT required: the user's reserve pays the network fee
-    /// through `quoteFee()`, so the protocol contributes no capital.
+    /// @notice Protocol capital held by the bridge to cover a CCIP fee that
+    /// drifts above the quote. The user's reserve pays the quoted fee, so
+    /// this buffer is normally zero; it exists so a fee increase does not
+    /// strand every top-up.
     uint256 public feeReserve;
     uint256 public destinationGasLimit;
     ICCIPRouter public immutable ccipRouter;
     IWETH9 public immutable weth;
     IERC20 public immutable usdc;
-    IUniswapV3Pool public immutable basePool;
+    /// @notice The Uniswap V3 source pool used to swap WETH for USDC.
+    /// Mutable for demo/testing purposes: a different pool can be configured
+    /// when upgrading the pool addresses without redeploying.
+    IUniswapV3Pool public basePool;
     uint64 public immutable destinationSelector;
     uint64 public immutable sourceSelector;
 
@@ -60,6 +77,11 @@ contract TrestleCCIPBridge is Ownable, ReentrancyGuard {
         bytes32 messageId
     );
     event MinUsdcPerEthUpdated(uint256 minUsdcPerEth);
+    event DestinationReceiverConfigured(address indexed receiver);
+    event BasePoolConfigured(address indexed pool);
+    event FeeReserveDeposited(address indexed sender, uint256 amount, uint256 total);
+    event FeeReserveWithdrawn(address indexed recipient, uint256 amount, uint256 total);
+    event TokensRescued(address indexed token, address indexed recipient, uint256 amount);
 
     constructor(
         address vault_,
@@ -84,7 +106,10 @@ contract TrestleCCIPBridge is Ownable, ReentrancyGuard {
         basePool = IUniswapV3Pool(basePool_);
         destinationSelector = destinationSelector_;
         sourceSelector = sourceSelector_;
-        destinationGasLimit = 500_000;
+        // The destination call swaps USDC to WETH, unwraps it and credits the
+        // sub-account, so it needs materially more than a simple token
+        // transfer. 500k is too tight for that path on the testnet.
+        destinationGasLimit = 1_500_000;
 
         require(basePool.token0() == address(usdc_) && basePool.token1() == address(weth_), "Unexpected pool tokens");
     }
@@ -127,8 +152,11 @@ contract TrestleCCIPBridge is Ownable, ReentrancyGuard {
         uint256 wethBefore = weth.balanceOf(address(this));
         weth.deposit{value: swapValue}();
         uint256 wethAmount = weth.balanceOf(address(this)) - wethBefore;
-        weth.approve(address(basePool), wethAmount);
+        IERC20(address(weth)).forceApprove(address(basePool), wethAmount);
         _swapWethForUsdc(wethAmount);
+        // The pool allowance is cleared again: a live allowance would let the
+        // pool pull WETH from the bridge at any later moment.
+        IERC20(address(weth)).forceApprove(address(basePool), 0);
         uint256 usdcAmount = usdc.balanceOf(address(this)) - usdcBefore;
         require(usdcAmount > 0, "No USDC output");
 
@@ -152,16 +180,21 @@ contract TrestleCCIPBridge is Ownable, ReentrancyGuard {
             _buildMessage(requestId, subAccount, nativeAmount, usdcAmount, expiry, commitment);
 
         // The fee is recomputed against the final message. It normally equals
-        // the quote exactly; any drift is covered by the balance the bridge
-        // already holds.
+        // the quote exactly; any drift is covered by the fee reserve the
+        // protocol may hold on top of the user's funding.
         uint256 finalFee = ccipRouter.getFee(destinationSelector, message);
         require(address(this).balance >= finalFee, "Insufficient fee reserve");
+
+        // Effects before the interaction: the request is marked as dispatched
+        // and its commitment recorded BEFORE the router is called, so the
+        // replay protection never depends on the order of the external call.
+        dispatchedRequests[requestId] = true;
+        requestCommitments[requestId] = commitment;
+
         usdc.forceApprove(address(ccipRouter), usdcAmount);
         messageId = ccipRouter.ccipSend{value: finalFee}(destinationSelector, message);
         usdc.forceApprove(address(ccipRouter), 0);
 
-        dispatchedRequests[requestId] = true;
-        requestCommitments[requestId] = commitment;
         emit TopupDispatched(requestId, subAccount, nativeAmount, usdcAmount, commitment, messageId);
     }
 
@@ -224,26 +257,55 @@ contract TrestleCCIPBridge is Ownable, ReentrancyGuard {
         }
     }
 
-    function setVault(address newVault) external onlyOwner {
-        require(newVault != address(0), "Vault required");
-        vault = newVault;
-    }
-
+    /// @notice Points the bridge at the receiver the CCIP message is sent to.
+    /// @dev This can be called exactly ONCE. The receiver is deployed after
+    /// this bridge (it pins this bridge's address), so the address cannot be
+    /// a constructor argument — but it must never be re-pointed afterwards,
+    /// or the owner could redirect every delivery to a contract they control.
     function setDestinationReceiver(address receiver) external onlyOwner {
         require(receiver != address(0), "Receiver required");
+        require(address(destinationReceiver) == address(0), "Receiver already configured");
         destinationReceiver = receiver;
+        emit DestinationReceiverConfigured(receiver);
     }
 
-    function setFeeReserve(uint256 newFeeReserve) external onlyOwner {
-        feeReserve = newFeeReserve;
+    /// @notice Points the bridge at the source Uniswap V3 pool used for WETH→USDC swaps.
+    /// @dev This can be called once to update the pool address. The pool must be a
+    /// valid Uniswap V3 pool with USDC as token0 and WETH as token1.
+    function setBasePool(address pool) external onlyOwner {
+      require(pool != address(0), "Pool required");
+      require(address(basePool) == address(0), "Pool already configured");
+      basePool = IUniswapV3Pool(pool);
+      emit BasePoolConfigured(pool);
+    }
+
+    /// @notice Adds protocol capital to the bridge to cover a CCIP fee that
+    /// drifts above the quote. The user's reserve pays the quoted fee, so
+    /// this buffer is normally zero.
+    function depositFeeReserve() external payable {
+        require(msg.value > 0, "Amount must be positive");
+        feeReserve += msg.value;
+        emit FeeReserveDeposited(msg.sender, msg.value, feeReserve);
+    }
+
+    /// @notice Withdraws protocol capital from the fee reserve. This is
+    /// protocol-owned money only: no user funds ever rest in the bridge.
+    function withdrawFeeReserve(address recipient, uint256 amount) external onlyOwner {
+        require(recipient != address(0), "Recipient required");
+        require(amount <= feeReserve, "Insufficient fee reserve");
+        feeReserve -= amount;
+        (bool ok,) = payable(recipient).call{value: amount}("");
+        require(ok, "ETH transfer failed");
+        emit FeeReserveWithdrawn(recipient, amount, feeReserve);
     }
 
     /// @notice Adjusts the minimum USDC output per ETH accepted from the swap.
     /// @dev The floor is a slippage guard, not a price feed. Test networks
     /// often quote ETH far below mainnet levels, so the owner can lower it
-    /// instead of stranding every user's top-up.
+    /// instead of stranding every user's top-up — but never below
+    /// `MIN_USDC_PER_ETH_FLOOR`, which keeps the guard meaningful.
     function setMinUsdcPerEth(uint256 newMinUsdcPerEth) external onlyOwner {
-        require(newMinUsdcPerEth > 0, "Invalid floor");
+        require(newMinUsdcPerEth >= MIN_USDC_PER_ETH_FLOOR, "Invalid floor");
         minUsdcPerEth = newMinUsdcPerEth;
         emit MinUsdcPerEthUpdated(newMinUsdcPerEth);
     }
@@ -251,6 +313,16 @@ contract TrestleCCIPBridge is Ownable, ReentrancyGuard {
     function setDestinationGasLimit(uint256 newDestinationGasLimit) external onlyOwner {
         require(newDestinationGasLimit != 0, "Gas limit required");
         destinationGasLimit = newDestinationGasLimit;
+    }
+
+    /// @notice Recover tokens accidentally sent to the bridge.
+    /// @dev The bridge holds no user funds at rest: the WETH is swapped and
+    /// the USDC is bridged inside the same transaction, so a failure unwinds
+    /// the whole top-up.
+    function rescueToken(address token, address recipient, uint256 amount) external onlyOwner {
+        require(recipient != address(0), "Recipient required");
+        IERC20(token).safeTransfer(recipient, amount);
+        emit TokensRescued(token, recipient, amount);
     }
 
     receive() external payable {}

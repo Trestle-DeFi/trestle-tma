@@ -24,6 +24,28 @@ async function main() {
   const vault = (await ethers.getContractFactory("TrestleMainVault")).attach(
     vaultAddress,
   );
+
+  // The origin chain id is part of every request id, so the vault and the
+  // reactive guard have to agree on it. A mismatch makes every callback
+  // revert with "Invalid request ID" — a silent, total stop of the system.
+  const guardDeployment = readDeployment(
+    "./deployments/lasnaTestnet-TrestleReactiveGuard.json",
+  );
+  const expectedOriginChainId = BigInt(
+    process.env.ORIGIN_CHAIN_ID || guardDeployment.originChainId || 1301,
+  );
+  const vaultOriginChainId = await vault.originChainId();
+  if (vaultOriginChainId !== expectedOriginChainId) {
+    throw new Error(
+      `Vault origin chain ${vaultOriginChainId} does not match the guard's ${expectedOriginChainId}. ` +
+        "Every callback would revert with 'Invalid request ID'.",
+    );
+  }
+  console.log("Vault origin chain id:", vaultOriginChainId.toString());
+
+  // The vault's bridge can only be configured once: a re-pointable bridge
+  // would let the owner route every user's reserve to a contract they
+  // control.
   if ((await vault.topupBridge()) !== bridgeAddress) {
     await (await vault.setTopupBridge(bridgeAddress)).wait();
     console.log("Vault topupBridge configured");
@@ -32,21 +54,30 @@ async function main() {
   const bridge = (
     await ethers.getContractFactory("TrestleCCIPBridge")
   ).attach(bridgeAddress);
-  if ((await bridge.vault()) !== vaultAddress) {
-    await (await bridge.setVault(vaultAddress)).wait();
-    console.log("Bridge vault configured");
+  // The bridge's vault is immutable — it was pinned at deployment.
+  const bridgeVault = await bridge.vault();
+  if (bridgeVault.toLowerCase() !== vaultAddress.toLowerCase()) {
+    throw new Error(
+      `Bridge vault ${bridgeVault} does not match vault ${vaultAddress}. ` +
+        "The bridge pins its vault at deployment: redeploy the bridge and the vault.",
+    );
   }
+  // The destination receiver can only be configured once, for the same
+  // reason: the receiver is deployed after the bridge, so it cannot be a
+  // constructor argument.
   if ((await bridge.destinationReceiver()) !== receiverAddress) {
     await (await bridge.setDestinationReceiver(receiverAddress)).wait();
     console.log("Bridge destinationReceiver configured");
   }
 
   // The CCIP fee is paid out of the incoming funding, so the bridge itself
-  // needs no capital at all. `feeReserve` is an optional emergency buffer.
+  // needs no capital at all. `feeReserve` is an optional emergency buffer:
+  // it is real capital deposited into the bridge, which covers a fee that
+  // drifts above the quote.
   const feeReserve = process.env.CCIP_FEE_RESERVE_WEI || "0";
-  if (BigInt(feeReserve) > 0n && (await bridge.feeReserve()) !== BigInt(feeReserve)) {
-    await (await bridge.setFeeReserve(feeReserve)).wait();
-    console.log("Bridge feeReserve configured");
+  if (BigInt(feeReserve) > 0n && (await bridge.feeReserve()) < BigInt(feeReserve)) {
+    await (await bridge.depositFeeReserve({ value: BigInt(feeReserve) })).wait();
+    console.log("Bridge feeReserve funded");
   }
 
   const destinationGasLimit = process.env.CCIP_DESTINATION_GAS_LIMIT || "500000";

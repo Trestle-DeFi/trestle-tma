@@ -1,0 +1,14 @@
+{
+  "network": "baseSepolia",
+  "contract": "TrestleMainVault",
+  "address": "0x33F04DEa7F26a7Ef5FEE9dBDbA8751CEC60bB213",
+  "deployer": "0x9280b24542a52cEE54a78dB65A497D8BeC4BAB94",
+  "callbackProxy": "0x476F44b11F5C942c58f4c8E3d0300E5710743585",
+  "reactiveSender": "0x6A08C1eE8102B41935a758b5E3093b075113E615",
+  "constructorArgs": [
+    "0x476F44b11F5C942c58f4c8E3d0300E5710743585",
+    "0x6A08C1eE8102B41935a758b5E3093b075113E615"
+  ],
+  "timestamp": "2026-11-28T19:43:31.576Z",
+  "txHash": "0x1c0656e21d6bf0b655351b9d24491bbe7415ab1a9f95067f6bc68daee68308ec"
+}

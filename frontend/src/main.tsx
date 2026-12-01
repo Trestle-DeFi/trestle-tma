@@ -6,6 +6,7 @@ import { config } from "./config/web3";
 import App from "./App";
 import "./index.css";
 import { initErrorLogging } from "./lib/logErrors";
+import { PluginAuthProvider } from "./components/PluginAuthProvider";
 
 initErrorLogging();
 
@@ -15,7 +16,9 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <WagmiProvider config={config}>
       <QueryClientProvider client={queryClient}>
-        <App />
+        <PluginAuthProvider>
+          <App />
+        </PluginAuthProvider>
       </QueryClientProvider>
     </WagmiProvider>
   </React.StrictMode>

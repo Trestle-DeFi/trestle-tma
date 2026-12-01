@@ -7,6 +7,22 @@
   "triggers": {
     "crons": ["5 0 * * *"]
   },
+  // Two SECRETS are required in production. They are deliberately NOT part
+  // of `vars` below — a secret in the config file is a secret in the repo.
+  // Set them once per environment with:
+  //
+  //   npx wrangler secret put REACTIVE_CALLBACK_SECRET   # callback relay → worker
+  //   npx wrangler secret put CRON_SECRET                 # yield cron → worker
+  //
+  // Both routes FAIL CLOSED: without the secret configured they answer
+  // 503/401 instead of accepting the request.
+  //   - REACTIVE_CALLBACK_SECRET authenticates the Set & Forget reactive
+  //     callback (header `X-Reactive-Callback-Secret`). Without it, anybody
+  //     could write settlement records for somebody else's sub-account.
+  //   - CRON_SECRET authenticates the manual yield trigger (header
+  //     `X-Cron-Secret`). Without it, anybody could trigger yields.
+  // The scheduled trigger (Cloudflare cron → `scheduled()`) needs neither:
+  // it is invoked by Cloudflare, not over HTTP.
   "d1_databases": [
     {
       "binding": "DB",
@@ -25,11 +41,11 @@
   },
   "vars": {
     "VAULT_SETTLEMENT_ADDRESS": "0x89e1404902a861DCFedbC685617B6cc986fD852E",
-    "REACTIVE_GUARD_ADDRESS": "0x93b1152F710d325154bF7A095c7509DA173DA25F",
+    "REACTIVE_GUARD_ADDRESS": "0x6A08C1eE8102B41935a758b5E3093b075113E615",
     "LASNA_RPC_URL": "https://lasna-rpc.rnk.dev/",
     "SET_FORGET_MIN_THRESHOLD_WEI": "1000000000000000",
     "SET_FORGET_MIN_COOLDOWN_SECONDS": "300",
-    "SET_FORGET_MAX_DAILY": "1000"
+    "SET_FORGET_MAX_DAILY": "10"
   },
   "observability": {
     "enabled": true

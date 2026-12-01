@@ -1,6 +1,7 @@
 import { parseEther } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { withPluginSchema } from "./schema.js";
+import { normalizeAddress } from "./auth.js";
 
 let signerAccount = null;
 
@@ -48,10 +49,16 @@ function ethToWeiString(value) {
 
 // Protocol bounds for per-user settings. They are configurable per deployment
 // (env vars) so a user is never pinned to a hardcoded threshold/cooldown/limit.
+//
+// `maxDaily` is the daily *refill* cap, which the ReactiveGuard enforces as
+// `maxDailyRefillsLimit` (10 in the current deployment). The registry allows
+// 1000 daily spends and the vault 100 daily requests, so 10 is the strictest —
+// and therefore the effective — bound. `resolveBounds` tightens it further
+// when the live guard reports a smaller limit.
 export const DEFAULT_BOUNDS = {
   minThresholdWei: 1_000_000_000_000_000n,
   minCooldownSeconds: 300,
-  maxDaily: 1000,
+  maxDaily: 10,
 };
 
 export function resolveBounds(env = {}) {
@@ -83,6 +90,26 @@ export class ValidationError extends Error {
   }
 }
 
+export class NotFoundError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "NotFoundError";
+    this.code = "NOT_FOUND";
+  }
+}
+
+export class ConflictError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "ConflictError";
+    this.code = "CONFLICT";
+  }
+}
+
+// `uint64` is the widest integer the contracts accept for the cooldown and
+// the daily cap. A value outside that range can never be written on-chain.
+const UINT64_MAX = 18_446_744_073_709_551_615n;
+
 // Validate a per-user top-up configuration. Thresholds/targets are expressed
 // in ETH (18 decimals on chain) and are converted to wei for the bounds check.
 export function validateSubAccountConfig(config, bounds = DEFAULT_BOUNDS) {
@@ -107,12 +134,21 @@ export function validateSubAccountConfig(config, bounds = DEFAULT_BOUNDS) {
   if (targetWei <= thresholdWei) {
     throw new ValidationError("Target must be greater than threshold");
   }
+  // `NaN` and `Infinity` pass every comparison, so they have to be rejected
+  // explicitly — otherwise a non-numeric cooldown is stored as 0 and a
+  // fractional one is stored as a value the contract cannot hold.
+  if (!Number.isFinite(cooldown) || !Number.isInteger(cooldown)) {
+    throw new ValidationError("Cooldown must be a whole number of seconds");
+  }
   if (cooldown < bounds.minCooldownSeconds) {
     throw new ValidationError(
       `Cooldown must be at least ${bounds.minCooldownSeconds} seconds`
     );
   }
-  if (!Number.isInteger(maxDaily) || maxDaily < 1 || maxDaily > bounds.maxDaily) {
+  if (BigInt(cooldown) > UINT64_MAX) {
+    throw new ValidationError("Cooldown is out of range");
+  }
+  if (!Number.isFinite(maxDaily) || !Number.isInteger(maxDaily) || maxDaily < 1 || maxDaily > bounds.maxDaily) {
     throw new ValidationError(
       `Max daily limit must be between 1 and ${bounds.maxDaily}`
     );
@@ -142,43 +178,51 @@ export async function createSubAccount(db, address, mainVaultRef, config, bounds
   } = config;
 
   if (!address || !mainVaultRef) {
-    throw new Error("address and mainVault are required");
+    throw new ValidationError("address and mainVault are required");
   }
 
-  validateSubAccountConfig({ threshold, target, cooldown, maxDaily }, bounds);
+  const owner = normalizeAddress(address);
+  if (!owner) {
+    throw new ValidationError("address must be a valid wallet address");
+  }
+  const vaultRef = normalizeAddress(mainVaultRef);
+  if (!vaultRef) {
+    throw new ValidationError("mainVault must be a valid wallet address");
+  }
+
+  const validated = validateSubAccountConfig({ threshold, target, cooldown, maxDaily }, bounds);
 
   return withPluginSchema(db, async () => {
-    const existing = await db.prepare(
-      "SELECT * FROM sub_accounts WHERE user_address = ?"
-    ).bind(address).first();
-
-    if (existing) {
-      throw new Error(`Sub-account already exists for address ${address}`);
-    }
-
     const now = Math.floor(Date.now() / 1000);
-    await db.prepare(
-      "INSERT INTO sub_accounts (user_address, main_vault_ref, threshold, target, cooldown, max_daily, is_active, created_at, updated_at, sequence, total_spent_today) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 0, '0')"
+    // The insert is the conflict check: a second concurrent create of the
+    // same wallet loses the race and is reported as a conflict instead of
+    // failing with a raw UNIQUE constraint error.
+    const result = await db.prepare(
+      "INSERT INTO sub_accounts (user_address, main_vault_ref, threshold, target, cooldown, max_daily, is_active, created_at, updated_at, sequence, total_spent_today) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 0, '0') ON CONFLICT(user_address) DO NOTHING"
     ).bind(
-      address,
-      mainVaultRef,
+      owner,
+      vaultRef,
       String(threshold),
       String(target),
-      Number(cooldown) || 0,
-      Number(maxDaily) || 0,
+      validated.cooldown,
+      validated.maxDaily,
       now,
       now
     ).run();
 
+    if (result?.meta?.changes === 0) {
+      throw new ConflictError(`Sub-account already exists for address ${owner}`);
+    }
+
     const row = await db.prepare(
       "SELECT * FROM sub_accounts WHERE user_address = ?"
-    ).bind(address).first();
+    ).bind(owner).first();
 
-    await logConfigurationChanges(db, address, {}, {
+    await logConfigurationChanges(db, owner, {}, {
       threshold: String(threshold),
       target: String(target),
-      cooldown: Number(cooldown) || 0,
-      maxDaily: Number(maxDaily) || 0,
+      cooldown: validated.cooldown,
+      maxDaily: validated.maxDaily,
     });
 
     return toApiSubAccount(row);
@@ -186,24 +230,41 @@ export async function createSubAccount(db, address, mainVaultRef, config, bounds
 }
 
 export async function getSubAccount(db, address) {
+  const owner = normalizeAddress(address);
+  if (!owner) return null;
   return withPluginSchema(db, async () => {
     const row = await db.prepare(
       "SELECT * FROM sub_accounts WHERE user_address = ?"
-    ).bind(address).first();
+    ).bind(owner).first();
     return toApiSubAccount(row);
   });
 }
 
-export async function listSubAccounts(db) {
+/**
+ * List the mirrored sub-accounts. When an address is given only that
+ * wallet's rows are returned — the API never exposes another user's index.
+ */
+export async function listSubAccounts(db, address = null) {
+  const owner = address ? normalizeAddress(address) : null;
+  if (address && !owner) return [];
   return withPluginSchema(db, async () => {
-    const { results } = await db.prepare(
-      "SELECT * FROM sub_accounts ORDER BY created_at DESC"
-    ).all();
+    const { results } = owner
+      ? await db.prepare(
+          "SELECT * FROM sub_accounts WHERE user_address = ? ORDER BY created_at DESC"
+        ).bind(owner).all()
+      : await db.prepare(
+          "SELECT * FROM sub_accounts ORDER BY created_at DESC"
+        ).all();
     return (results || []).map(toApiSubAccount);
   });
 }
 
 export async function updateSubAccount(db, address, updates, bounds = DEFAULT_BOUNDS) {
+  const owner = normalizeAddress(address);
+  if (!owner) {
+    throw new ValidationError("address must be a valid wallet address");
+  }
+
   const filteredUpdates = {};
   for (const [key, value] of Object.entries(updates || {})) {
     const column = UPDATE_FIELDS[key];
@@ -212,16 +273,16 @@ export async function updateSubAccount(db, address, updates, bounds = DEFAULT_BO
   }
 
   if (Object.keys(filteredUpdates).length === 0) {
-    throw new Error("No valid updates provided");
+    throw new ValidationError("No valid updates provided");
   }
 
   return withPluginSchema(db, async () => {
     const existing = await db.prepare(
       "SELECT * FROM sub_accounts WHERE user_address = ?"
-    ).bind(address).first();
+    ).bind(owner).first();
 
     if (!existing) {
-      throw new Error(`Sub-account not found: ${address}`);
+      throw new NotFoundError(`Sub-account not found: ${owner}`);
     }
 
     const merged = {
@@ -230,32 +291,38 @@ export async function updateSubAccount(db, address, updates, bounds = DEFAULT_BO
       cooldown: filteredUpdates.cooldown ?? existing.cooldown,
       maxDaily: filteredUpdates.max_daily ?? existing.max_daily,
     };
-    validateSubAccountConfig(merged, bounds);
+    const validated = validateSubAccountConfig(merged, bounds);
 
-    const setClause = Object.keys(filteredUpdates)
+    // The values that are written are the validated numbers, never the raw
+    // strings the client sent.
+    const writes = { ...filteredUpdates };
+    if ("cooldown" in writes) writes.cooldown = validated.cooldown;
+    if ("max_daily" in writes) writes.max_daily = validated.maxDaily;
+
+    const setClause = Object.keys(writes)
       .map(key => `${key} = ?`)
       .join(", ");
-    const values = Object.values(filteredUpdates).map(v =>
+    const values = Object.values(writes).map(v =>
       typeof v === "boolean" ? (v ? 1 : 0) : v
     );
 
     await db.prepare(
       `UPDATE sub_accounts SET ${setClause}, updated_at = strftime('%s', 'now') WHERE user_address = ?`
     )
-      .bind(...values, address)
+      .bind(...values, owner)
       .run();
 
     const row = await db.prepare(
       "SELECT * FROM sub_accounts WHERE user_address = ?"
-    ).bind(address).first();
+    ).bind(owner).first();
 
     if (!row) {
-      throw new Error(`Sub-account not found: ${address}`);
+      throw new NotFoundError(`Sub-account not found: ${owner}`);
     }
 
     await logConfigurationChanges(
       db,
-      address,
+      owner,
       {
         threshold: String(existing.threshold),
         target: String(existing.target),
@@ -265,8 +332,8 @@ export async function updateSubAccount(db, address, updates, bounds = DEFAULT_BO
       {
         threshold: String(merged.threshold),
         target: String(merged.target),
-        cooldown: Number(merged.cooldown),
-        maxDaily: Number(merged.maxDaily),
+        cooldown: validated.cooldown,
+        maxDaily: validated.maxDaily,
       }
     );
 
@@ -296,23 +363,27 @@ async function logConfigurationChanges(db, address, previous, next) {
 }
 
 export async function deleteSubAccount(db, address) {
+  const owner = normalizeAddress(address);
+  if (!owner) {
+    throw new ValidationError("address must be a valid wallet address");
+  }
   return withPluginSchema(db, async () => {
     // Clean up dependent rows so FKs stay consistent.
     await db.prepare(
       "DELETE FROM reactive_callback_logs WHERE subscription_id IN (SELECT id FROM reactive_subscriptions WHERE sub_account_address = ?)"
-    ).bind(address).run();
+    ).bind(owner).run();
     await db.prepare(
       "DELETE FROM reactive_subscriptions WHERE sub_account_address = ?"
-    ).bind(address).run();
+    ).bind(owner).run();
     await db.prepare(
       "DELETE FROM topup_requests WHERE sub_account_address = ?"
-    ).bind(address).run();
+    ).bind(owner).run();
     await db.prepare(
       "DELETE FROM sub_account_events WHERE sub_account_address = ?"
-    ).bind(address).run();
+    ).bind(owner).run();
     await db.prepare(
       "DELETE FROM sub_accounts WHERE user_address = ?"
-    ).bind(address).run();
+    ).bind(owner).run();
   });
 }
 
@@ -349,13 +420,15 @@ export async function emitLowBalanceEvent(db, subAccountAddress, currentBalance,
  * @returns {Promise<UserPreferences|null>}
  */
 export async function getUserPreferences(db, userAddress) {
+  const owner = normalizeAddress(userAddress);
+  if (!owner) return null;
   return withPluginSchema(db, async () => {
     const row = await db.prepare(
       "SELECT * FROM user_preferences WHERE user_address = ?"
-    ).bind(userAddress).first();
-    
+    ).bind(owner).first();
+
     if (!row) return null;
-    
+
     return {
       userAddress: row.user_address,
       autoTopupEnabled: Boolean(row.auto_topup_enabled),
@@ -368,8 +441,9 @@ export async function getUserPreferences(db, userAddress) {
 }
 
 export async function saveUserPreferences(db, preferences) {
-  if (!preferences?.userAddress) {
-    throw new ValidationError("userAddress is required");
+  const owner = normalizeAddress(preferences?.userAddress);
+  if (!owner) {
+    throw new ValidationError("userAddress must be a valid wallet address");
   }
 
   const riskLevel = preferences.riskLevel ?? "medium";
@@ -380,7 +454,7 @@ export async function saveUserPreferences(db, preferences) {
   return withPluginSchema(db, async () => {
     const existing = await db.prepare(
       "SELECT * FROM user_preferences WHERE user_address = ?"
-    ).bind(preferences.userAddress).first();
+    ).bind(owner).first();
 
     const autoTopupEnabled =
       preferences.autoTopupEnabled ?? (existing ? Boolean(existing.auto_topup_enabled) : true);
@@ -394,7 +468,7 @@ export async function saveUserPreferences(db, preferences) {
     await db.prepare(
       "INSERT INTO user_preferences (user_address, auto_topup_enabled, notifications_enabled, risk_level, gas_optimization, last_updated) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_address) DO UPDATE SET auto_topup_enabled=excluded.auto_topup_enabled, notifications_enabled=excluded.notifications_enabled, risk_level=excluded.risk_level, gas_optimization=excluded.gas_optimization, last_updated=excluded.last_updated"
     ).bind(
-      preferences.userAddress,
+      owner,
       autoTopupEnabled ? 1 : 0,
       notificationsEnabled ? 1 : 0,
       riskLevel,
@@ -414,12 +488,12 @@ export async function saveUserPreferences(db, preferences) {
     const next = { autoTopupEnabled, notificationsEnabled, riskLevel, gasOptimization };
     for (const key of Object.keys(next)) {
       if (String(prev[key] ?? "") !== String(next[key])) {
-        await logConfigurationChange(db, preferences.userAddress, key, prev[key], next[key]);
+        await logConfigurationChange(db, owner, key, prev[key], next[key]);
       }
     }
 
     return {
-      userAddress: preferences.userAddress,
+      userAddress: owner,
       autoTopupEnabled,
       notificationsEnabled,
       riskLevel,
@@ -435,11 +509,15 @@ export async function saveUserPreferences(db, preferences) {
  * @param {number} [limit]
  */
 export async function getUserConfigurationHistory(db, userAddress, limit = 50) {
+  const owner = normalizeAddress(userAddress);
+  if (!owner) return [];
+  const parsedLimit = Number.parseInt(limit, 10);
+  const safeLimit = Number.isFinite(parsedLimit) ? Math.min(Math.max(parsedLimit, 1), 200) : 50;
   return withPluginSchema(db, async () => {
     const { results } = await db.prepare(
       "SELECT * FROM configuration_history WHERE user_address = ? ORDER BY timestamp DESC LIMIT ?"
-    ).bind(userAddress, limit).all();
-    
+    ).bind(owner, safeLimit).all();
+
     return (results || []).map(row => ({
       id: row.id,
       userAddress: row.user_address,
@@ -461,16 +539,25 @@ export async function getUserConfigurationHistory(db, userAddress, limit = 50) {
  * @param {string} [changedBy]
  */
 export async function logConfigurationChange(db, userAddress, settingKey, oldValue, newValue, changedBy = 'user') {
+  const owner = normalizeAddress(userAddress);
+  if (!owner) {
+    throw new ValidationError("userAddress must be a valid wallet address");
+  }
+  const toText = (value) => {
+    if (value === undefined || value === null) return null;
+    return typeof value === 'object' ? JSON.stringify(value) : String(value);
+  };
+
   return withPluginSchema(db, async () => {
     const timestamp = Math.floor(Date.now() / 1000);
-    
+
     await db.prepare(
       "INSERT INTO configuration_history (user_address, setting_key, old_value, new_value, timestamp, changed_by) VALUES (?, ?, ?, ?, ?, ?)"
     ).bind(
-      userAddress,
+      owner,
       settingKey,
-      typeof oldValue === 'object' ? JSON.stringify(oldValue) : String(oldValue),
-      typeof newValue === 'object' ? JSON.stringify(newValue) : String(newValue),
+      toText(oldValue),
+      toText(newValue),
       timestamp,
       changedBy
     ).run();

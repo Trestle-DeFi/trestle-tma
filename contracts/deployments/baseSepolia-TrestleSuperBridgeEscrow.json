@@ -1,0 +1,18 @@
+{
+  "network": "baseSepolia",
+  "contract": "TrestleSuperBridgeEscrow",
+  "address": "0xB8d1dE2A292eeB8d2aEF27D5294cD077F007e9c4",
+  "deployer": "0x9280b24542a52cEE54a78dB65A497D8BeC4BAB94",
+  "vault": "0x2B7d4Ad5507ac79Ddc818e16549Fb4877c63760a",
+  "destinationSettler": "0xC878166Bc446cb6Db91Dc55e9CcD1405834bc06B",
+  "destinationChainId": 1301,
+  "keeper": "0x9280b24542a52cEE54a78dB65A497D8BeC4BAB94",
+  "constructorArgs": [
+    "0x2B7d4Ad5507ac79Ddc818e16549Fb4877c63760a",
+    "0xC878166Bc446cb6Db91Dc55e9CcD1405834bc06B",
+    1301,
+    "0x9280b24542a52cEE54a78dB65A497D8BeC4BAB94"
+  ],
+  "timestamp": "2026-12-01T01:34:02.570Z",
+  "txHash": "0x66f3df5e76dc899a3d09c288649f4fb4aad79eb34f972df2759db07dd918d177"
+}

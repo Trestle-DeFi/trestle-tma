@@ -28,6 +28,18 @@ vi.mock("./ConfigurationPanel", () => ({
   ),
 }));
 
+// Pausing and resuming write to the guard on Lasna, so the on-chain hook is
+// mocked here. Every mock is a spy, which lets the tests assert that the
+// chain is written — not only the worker's index.
+const mockOnchain = {
+  pauseSelf: vi.fn(),
+  resumeSelf: vi.fn(),
+};
+
+vi.mock("../../plugins/setForget/hooks/useOnchain", () => ({
+  useOnchain: () => mockOnchain,
+}));
+
 const WALLET = "0x1234567890abcdef1234567890abcdef12345678";
 const OTHER_WALLET = "0x9999999999999999999999999999999999999999";
 const MAIN_VAULT = "0xd8FD13A95e54640206167d31bb39eF5FfF5dF231";
@@ -50,6 +62,10 @@ beforeEach(() => {
   mockPluginApi.mockReset();
   mockAccountState.address = undefined;
   localStorage.clear();
+  mockOnchain.pauseSelf.mockReset();
+  mockOnchain.resumeSelf.mockReset();
+  mockOnchain.pauseSelf.mockResolvedValue("0xpause");
+  mockOnchain.resumeSelf.mockResolvedValue("0xresume");
 });
 
 afterEach(() => {
@@ -162,7 +178,7 @@ describe("ConfigurationManager", () => {
     expect(screen.getAllByText("Disabled")).toHaveLength(2);
   });
 
-  it("persists preference changes reported by the configuration panel", async () => {
+  it("keeps its displayed preferences in sync with the configuration panel", async () => {
     const user = userEvent.setup();
     mockAccountState.address = WALLET;
     mockPluginApi.mockResolvedValue([]);
@@ -177,10 +193,16 @@ describe("ConfigurationManager", () => {
 
     await user.click(screen.getByTestId("configuration-panel"));
 
-    const stored = JSON.parse(localStorage.getItem(`user-config-${WALLET}`) ?? "{}");
-    expect(stored.autoTopupEnabled).toBe(false);
-    expect(stored.riskLevel).toBe("high");
-    expect(typeof stored.lastUpdated).toBe("number");
+    await waitFor(() => {
+      expect(screen.getByText("High")).toBeInTheDocument();
+    });
+
+    // The panel persists the preferences itself, so the manager must not
+    // issue a second write for the same user action.
+    expect(mockPluginApi).not.toHaveBeenCalledWith(
+      "/api/plugins/set-forget/configuration/preferences",
+      expect.objectContaining({ method: "PUT" }),
+    );
   });
 
   it("does not persist preference changes when no wallet is connected", async () => {

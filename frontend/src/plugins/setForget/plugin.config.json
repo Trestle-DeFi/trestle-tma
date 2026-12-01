@@ -20,11 +20,11 @@
       "chainId": 84532,
       "rpcUrl": "https://sepolia.base.org",
       "contract": "TrestleMainVault",
-      "contractAddress": "0xbF649Fdf17203ad9432d25EEDF277B85b854F36f",
+      "contractAddress": "0x2B7d4Ad5507ac79Ddc818e16549Fb4877c63760a",
       "additionalContracts": [
         {
-          "contract": "TrestleCCIPBridge",
-          "contractAddress": "0x92011256eB929Ee92c501c67d461B505aB8edaFC"
+          "contract": "TrestleSuperBridgeEscrow",
+          "contractAddress": "0xB8d1dE2A292eeB8d2aEF27D5294cD077F007e9c4"
         }
       ],
       "explorer": "https://sepolia.basescan.org",
@@ -38,19 +38,19 @@
       "contractAddress": "0x5c6F85EdcCC12E4B0c096bd002fD27699B7Ae740",
       "additionalContracts": [
         {
-          "contract": "TrestleCCIPReceiver",
-          "contractAddress": "0xB0aAcF8b6345f3342781d1A3D995D84375DB7d8E"
+          "contract": "TrestleSuperBridgeSettler",
+          "contractAddress": "0xC878166Bc446cb6Db91Dc55e9CcD1405834bc06B"
         }
       ],
       "explorer": "https://unichain-sepolia.blockscout.com",
       "role": "destination",
-      "purpose": "Self-service sub-account registry and CCIP receiver that credits the destination user"
+      "purpose": "Self-service sub-account registry and Superbridge settler that credits the destination user"
     },
     "lasnaTestnet": {
       "chainId": 5318007,
       "rpcUrl": "https://lasna-rpc.rnk.dev/",
       "contract": "TrestleReactiveGuard",
-      "contractAddress": "0x93b1152F710d325154bF7A095c7509DA173DA25F",
+      "contractAddress": "0x6A08C1eE8102B41935a758b5E3093b075113E615",
       "explorer": "https://lasna.reactscan.net",
       "role": "reactive",
       "purpose": "Reactive subscription and callback triggering"

@@ -26,15 +26,29 @@ contract TrestleReactiveGuard is AbstractReactive, Ownable, ReentrancyGuard {
     }
 
     uint256 public constant DESTINATION_CHAIN_ID = 84532;
-    uint64 public constant CALLBACK_GAS_LIMIT = 250000;
+    /// @notice Gas forwarded to the Base callback. The callback releases the
+    /// user's reserve through a Uniswap swap and a CCIP send in one call, so
+    /// it needs materially more than a simple balance-credit callback.
+    /// @dev The payload is built with `abi.encodeWithSignature` rather than
+    /// `abi.encode`, because the Reactive callback proxy prepends a 4-byte
+    /// selector to the payload. A plain `abi.encode` of the arguments would
+    /// make the proxy's selector land in the middle of the first argument and
+    /// decode to the wrong values.
+    uint64 public constant CALLBACK_GAS_LIMIT = 1500000;
     uint64 public constant MAX_DAILY_DEFAULT = 10;
     uint64 public constant COOLDOWN_PERIOD = 300;
+    /// @notice Protocol ceiling on the per-user cooldown. Without it the
+    /// owner could set a user's cooldown to an arbitrarily large value, which
+    /// is a de-facto kill switch on that user's auto-topup.
+    uint64 public constant MAX_COOLDOWN_PERIOD = 604800;
 
     uint64 public maxDailyRefillsLimit = MAX_DAILY_DEFAULT;
     /// @notice Protocol floor on the per-user cooldown. Zero means users may
     /// pick any cooldown above zero; the owner can raise the floor to keep
     /// refills from being spammed across all users at once.
     uint64 public minCooldownPeriod;
+    /// @notice Protocol ceiling on the per-user cooldown.
+    uint64 public maxCooldownPeriod = MAX_COOLDOWN_PERIOD;
 
     uint256 public immutable ORIGIN_CHAIN_ID;
     address public immutable ORIGIN_CONTRACT;
@@ -59,6 +73,7 @@ contract TrestleReactiveGuard is AbstractReactive, Ownable, ReentrancyGuard {
     event CooldownEnforced(address indexed subAccount, uint256 retryAfter);
     event MaxDailyRefillsLimitUpdated(uint64 limit);
     event MinCooldownPeriodUpdated(uint64 period);
+    event MaxCooldownPeriodUpdated(uint64 period);
     event SubscriptionPaused(address indexed subAccount, uint256 timestamp);
 
     constructor(uint256 originChainId_, address originContract_, uint256 lowBalanceTopic_) payable Ownable(msg.sender) {
@@ -88,8 +103,16 @@ contract TrestleReactiveGuard is AbstractReactive, Ownable, ReentrancyGuard {
 
     /// @notice Raises the protocol floor on every user's cooldown.
     function setMinCooldownPeriod(uint64 period) external onlyOwner {
+        require(period > 0 && period <= maxCooldownPeriod, "Invalid min cooldown");
         minCooldownPeriod = period;
         emit MinCooldownPeriodUpdated(period);
+    }
+
+    /// @notice Lowers the protocol ceiling on every user's cooldown.
+    function setMaxCooldownPeriod(uint64 period) external onlyOwner {
+        require(period >= minCooldownPeriod && period <= MAX_COOLDOWN_PERIOD, "Invalid max cooldown");
+        maxCooldownPeriod = period;
+        emit MaxCooldownPeriodUpdated(period);
     }
 
     /// @notice Registers the caller as the owner of its own subscription.
@@ -126,6 +149,7 @@ contract TrestleReactiveGuard is AbstractReactive, Ownable, ReentrancyGuard {
         require(maxDailyRefills > 0 && maxDailyRefills <= maxDailyRefillsLimit, "Invalid max daily refills");
         require(cooldown > 0, "Invalid cooldown");
         require(cooldown >= minCooldownPeriod, "Cooldown too short");
+        require(cooldown <= maxCooldownPeriod, "Cooldown too long");
 
         subscriptions[subAccount] = Subscription({
             subAccount: subAccount,
@@ -159,7 +183,12 @@ contract TrestleReactiveGuard is AbstractReactive, Ownable, ReentrancyGuard {
     {
         address subOwner = subAccountOwners[subAccount];
         require(subOwner != address(0), "Sub-account not registered");
-        require(subOwner == msg.sender || msg.sender == owner(), "Not sub-account owner nor contract owner");
+        if (subOwner != msg.sender) {
+            // The protocol owner may STOP a top-up — that is its kill switch —
+            // but it may never START one: resuming spends the user's reserve
+            // without their consent.
+            require(msg.sender == owner() && !isActive, "Not sub-account owner");
+        }
         require(
             subscriptions[subAccount].isActive != isActive
                 || subscriptions[subAccount].maxDailyRefills != newMaxDailyRefills
@@ -169,22 +198,28 @@ contract TrestleReactiveGuard is AbstractReactive, Ownable, ReentrancyGuard {
         require(newMaxDailyRefills > 0 && newMaxDailyRefills <= maxDailyRefillsLimit, "Invalid max daily refills");
         require(newCooldown > 0, "Invalid cooldown");
         require(newCooldown >= minCooldownPeriod, "Cooldown too short");
+        require(newCooldown <= maxCooldownPeriod, "Cooldown too long");
         Subscription storage sub = subscriptions[subAccount];
         sub.isActive = isActive;
         sub.maxDailyRefills = newMaxDailyRefills;
         sub.cooldown = newCooldown;
-        sub.dailyRefillCount = 0;
+        // The daily refill counter is deliberately NOT reset here. It used to
+        // be cleared on every configuration change, so a user could defeat
+        // the protocol's rate limit by pausing and resuming, or by nudging
+        // the cooldown by a second. The counter rolls over with the day in
+        // `react`, which is the only thing that may reset it.
     }
 
     /// @notice Pauses the caller's own subscription. This is the user's off
-    /// switch: no further refills are requested, and the daily counter is
-    /// cleared so a later resume starts fresh.
+    /// switch: no further refills are requested.
+    /// @dev The daily refill counter is NOT cleared. Pausing and resuming
+    /// used to hand the user a fresh daily allowance, which defeated the
+    /// protocol's rate limit.
     function pauseSubscription(address subAccount) external {
         address subOwner = subAccountOwners[subAccount];
         require(subOwner != address(0), "Sub-account not registered");
         require(subOwner == msg.sender || msg.sender == owner(), "Not sub-account owner nor contract owner");
         subscriptions[subAccount].isActive = false;
-        subscriptions[subAccount].dailyRefillCount = 0;
         emit SubscriptionPaused(subAccount, block.timestamp);
     }
 
@@ -232,7 +267,15 @@ contract TrestleReactiveGuard is AbstractReactive, Ownable, ReentrancyGuard {
         sub.lastCooldownAt = block.timestamp;
         sub.dailyRefillCount++;
 
-        bytes memory payload = abi.encode(address(0), requestId, subAccount, refillAmount, block.timestamp, sequence);
+        bytes memory payload = abi.encodeWithSignature(
+            "releaseTopup(address,bytes32,address,uint256,uint256,uint64)",
+            address(0),
+            requestId,
+            subAccount,
+            refillAmount,
+            block.timestamp,
+            sequence
+        );
 
         SYSTEM.requestCallbackV_1_0(
             ISystemContract.CallbackConfiguration_V_1_0({

@@ -78,6 +78,22 @@ GitHub scheduled workflow is needed.
 Worker deploys require repo secrets: `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`
 (frontend needs no secrets — Pages builds it from the repo).
 
+The worker itself needs two **Cloudflare secrets** (not GitHub secrets, and not
+`vars` in `wrangler.jsonc` — a secret in the config file is a secret in the repo):
+
+```bash
+cd worker
+npx wrangler secret put REACTIVE_CALLBACK_SECRET   # Set & Forget reactive callback relay
+npx wrangler secret put CRON_SECRET                 # manual yield trigger
+```
+
+Both routes fail closed: without the secret configured they answer `503`/`401`
+instead of accepting the request. `REACTIVE_CALLBACK_SECRET` protects the
+Set & Forget callback endpoint — without it anybody could write settlement
+records for somebody else's sub-account. `CRON_SECRET` protects the manual
+yield trigger. The scheduled trigger (Cloudflare cron → `scheduled()`) needs
+neither, because Cloudflare invokes it directly.
+
 ## API Endpoints
 
 | Service | URL |

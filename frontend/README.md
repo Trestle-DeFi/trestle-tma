@@ -2,6 +2,14 @@
 
 React/Vite Telegram Mini-App for Trestle DeFi. Wallet via Reown AppKit + wagmi. Testnet contracts on Amoy + Virtual Vault for off-chain staking.
 
+> **⚡ 3-day demo:** The Set & Forget auto-topup plugin works end-to-end without a Superbridge API key using the keeper's simulate mode:
+>
+> ```bash
+> cd ../contracts && npm run keeper:superbridge:simulate
+> ```
+
+## Pages
+
 ## Pages
 
 - **Dashboard** — Vault balance overview, quick links

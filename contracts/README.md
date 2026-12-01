@@ -1,66 +1,61 @@
-## Foundry
+# Trestle Set & Forget — Contracts
 
-**Foundry is a blazing fast, portable and modular toolkit for Ethereum application development written in Rust.**
+Solidity implementation of the per-user "Set & Forget" auto-topup system:
+a Reactive guard watches a user's sub-account balance and, when it drops
+below the user's threshold, asks a Base Sepolia vault to release the user's
+own reserve and bridge the top-up to Unichain Sepolia.
 
-Foundry consists of:
+Two bridging paths are available:
 
-- **Forge**: Ethereum testing framework (like Truffle, Hardhat and DappTools).
-- **Cast**: Swiss army knife for interacting with EVM smart contracts, sending transactions and getting chain data.
-- **Anvil**: Local Ethereum node, akin to Ganache, Hardhat Network.
-- **Chisel**: Fast, utilitarian, and verbose solidity REPL.
+* **CCIP** (default) — ETH → USDC on Base, CCIP message, USDC → ETH on
+  Unichain. Fully on-chain.
+* **Superbridge** — native ETH bridged over the Superbridge API, with an
+  on-chain escrow on Base and a settler on Unichain. See
+  [`SUPERBRIDGE.md`](SUPERBRIDGE.md).
 
-## Documentation
+> The full project documentation — live deployments, architecture, the
+> cross-chain flow and the testnet gotchas — lives in
+> [`../CONTRACTS_README.md`](../CONTRACTS_README.md).
 
-https://book.getfoundry.sh/
+## Layout
 
-## Usage
+| Path | Purpose |
+|------|---------|
+| `src/` | The protocol contracts |
+| `test/` | Foundry test suites (one file per contract, plus the cross-chain end-to-end suites) |
+| `test/mocks/SetForgetMocks.sol` | Shared mocks: tokens, the Uniswap V3 pool stand-in, the CCIP router and the Reactive system contract |
+| `scripts/` | Hardhat 3 deployment, setup and verification scripts (ESM) |
+| `deployments/` | The live addresses and constructor arguments of the deployed contracts |
 
-### Build
+## Contracts
 
-```shell
-$ forge build
+| Contract | Chain | Role |
+|----------|-------|------|
+| `TrestleSubAccount` | Unichain Sepolia (1301) | Per-user balance, threshold/target config, spend detection |
+| `TrestleMainVault` | Base Sepolia (84532) | User reserves, release of a refill, CCIP funding |
+| `TrestleCCIPBridge` | Base Sepolia (84532) | ETH → USDC swap and CCIP dispatch |
+| `TrestleCCIPReceiver` | Unichain Sepolia (1301) | USDC → ETH settlement and credit to the user's sub-account |
+| `TrestleReactiveGuard` | Lasna Testnet (5318007) | Watches `LowBalanceDetected` and requests the callback |
+| `TrestleSuperBridgeEscrow` | Base Sepolia (84532) | Escrows a pending top-up and refunds what the bridge did not deliver |
+| `TrestleSuperBridgeSettler` | Unichain Sepolia (1301) | Receives the bridged ETH and credits the user's sub-account |
+
+## Development
+
+```bash
+forge build          # compile
+forge test           # run the test suites
+forge fmt            # format the sources
+forge fmt --check    # verify formatting (CI gate)
 ```
 
-### Test
+Foundry must be on `PATH` for the Hardhat tasks as well, because the
+`hardhat-foundry` plugin shells out to `forge`:
 
-```shell
-$ forge test
+```bash
+export PATH="$HOME/.foundry/bin:$PATH"
+npx hardhat compile
+npx hardhat run scripts/deploy-all.js
 ```
 
-### Format
-
-```shell
-$ forge fmt
-```
-
-### Gas Snapshots
-
-```shell
-$ forge snapshot
-```
-
-### Anvil
-
-```shell
-$ anvil
-```
-
-### Deploy
-
-```shell
-$ forge script script/Counter.s.sol:CounterScript --rpc-url <your_rpc_url> --private-key <your_private_key>
-```
-
-### Cast
-
-```shell
-$ cast <subcommand>
-```
-
-### Help
-
-```shell
-$ forge --help
-$ anvil --help
-$ cast --help
-```
+Deployment, setup and explorer verification are documented in
+[`../CONTRACTS_README.md`](../CONTRACTS_README.md).

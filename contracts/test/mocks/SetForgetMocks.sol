@@ -47,6 +47,15 @@ contract MockV3Pool {
     uint256 public rate;
     bool public exactInput;
     uint160 public sqrtPriceX96 = 79228162514264337593543950336;
+    /// @notice The amounts the pool reported on its last swap, so tests can
+    /// assert on the sign convention a real Uniswap V3 pool uses.
+    int256 public lastAmount0;
+    int256 public lastAmount1;
+    /// @notice The share of an exact-input order the pool actually fills, in
+    /// basis points. A real pool that cannot absorb the whole order takes
+    /// only part of it and leaves the remainder with the trader, which is
+    /// what strands USDC in a receiver that does not account for it.
+    uint256 public fillRatioBps = 10000;
 
     constructor(address token0_, address token1_, uint24 fee_, uint256 rate_, bool exactInput_) {
         token0 = token0_;
@@ -56,15 +65,16 @@ contract MockV3Pool {
         exactInput = exactInput_;
     }
 
+    function setFillRatioBps(uint256 ratioBps) external {
+        require(ratioBps <= 10000, "Invalid fill ratio");
+        fillRatioBps = ratioBps;
+    }
+
     function liquidity() external pure returns (uint128) {
         return 1e30;
     }
 
-    function slot0()
-        external
-        view
-        returns (uint160, int24, uint16, uint16, uint16, uint8, bool)
-    {
+    function slot0() external view returns (uint160, int24, uint16, uint16, uint16, uint8, bool) {
         return (sqrtPriceX96, 0, 0, 0, 0, 0, true);
     }
 
@@ -77,6 +87,9 @@ contract MockV3Pool {
         if (amountSpecified >= 0) {
             // Exact input: the specified amount is the input token.
             amountIn = uint256(amountSpecified);
+            // A pool that cannot absorb the whole order takes only part of
+            // it: the remainder stays with the trader.
+            amountIn = (amountIn * fillRatioBps) / 10000;
             amountOut = zeroForOne ? (amountIn * 1e18) / rate : (amountIn * rate) / 1e18;
         } else {
             // Exact output: the specified amount is the output token.
@@ -93,8 +106,14 @@ contract MockV3Pool {
         } else {
             MockToken(token0).mint(recipient, amountOut);
         }
-        // Uniswap V3 returns the positive amounts swapped, not the deltas.
-        return zeroForOne ? (int256(amountIn), int256(amountOut)) : (int256(amountOut), int256(amountIn));
+        // A real Uniswap V3 pool returns the pool's balance deltas: the input
+        // token is positive and the OUTPUT token is NEGATIVE, because the
+        // pool's balance of the output token decreases. Reproducing that sign
+        // convention here is essential: a mock that returns the output as a
+        // positive number hides any contract that trusts the returned sign.
+        lastAmount0 = zeroForOne ? int256(amountIn) : -int256(amountOut);
+        lastAmount1 = zeroForOne ? -int256(amountOut) : int256(amountIn);
+        return (lastAmount0, lastAmount1);
     }
 }
 
@@ -108,6 +127,7 @@ contract MockCCIPRouter is ICCIPRouter {
     address public lastToken;
     uint256 public lastTokenAmount;
     bytes public lastData;
+    bytes public lastExtraArgs;
     uint256 public feePaid;
     bool public consumeTokensEnabled;
 
@@ -125,6 +145,7 @@ contract MockCCIPRouter is ICCIPRouter {
         lastToken = message.tokenAmounts[0].token;
         lastTokenAmount = message.tokenAmounts[0].amount;
         lastData = message.data;
+        lastExtraArgs = message.extraArgs;
         feePaid = msg.value;
         if (consumeTokensEnabled) {
             MockToken(message.tokenAmounts[0].token)

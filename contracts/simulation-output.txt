@@ -1,0 +1,45 @@
+◇ injected env (18) from .env
+=== Set & Forget round-trip simulation ===
+ETH to sell into the funding pool : 0.25
+liquidity position value          : 3000.0000 USDC
+LP range                          : 100 ticks below / 100 ticks above
+top-up                            : 0.01 ETH, buffer 100 bps, 12 top-ups
+Base pool (re-priced)             : f500 0x94bfc0574FF48E92cE43d495376C477B1d0EEeC0
+Unichain pool (reference)         : f10000 0xa88bF2bF5583b386B19E73D1a26A5Ab0Fa90f12D
+
+Unichain reference : 30042 USDC/ETH, tick 173215, fee 10000
+Base target        : 3861 USDC/ETH, tick 193730, fee 500
+Base funding       : 25225 USDC/ETH
+
+--- step 1: sell ETH into the funding pool for USDC ---
+  spent 0.25000000 ETH -> 5573.4114 USDC (funding pool now 19812 USDC/ETH)
+
+--- step 2: push the target pool to the Unichain price ---
+  spent 54.8420 USDC -> 0.00511604 WETH, price now 30042 USDC/ETH, tick 173215
+
+--- step 3: buy the WETH the liquidity position still needs ---
+  need 0.09474416 more WETH (the re-price only produced 0.00511604), about 4290277816624721920.0000 USDC from the funding pool
+  spent 2861.0806 USDC -> 0.11014199 WETH (funding pool now 27421 USDC/ETH)
+
+--- step 4: verify price match ---
+  price matched! tick 173215, price 30042 USDC/ETH
+
+--- step 5: top-up cycle ---
+  # | base price | USDC out | ETH delivered | delivered/requested
+   1 |       2533 |   69.2651 |    0.00228173 | 2281 bps (this one 2281 bps)
+   2 |       2447 |   25.2603 |    0.00083173 | 1556 bps (this one 831 bps)
+   3 |       2074 |   22.8650 |    0.00075268 | 1288 bps (this one 752 bps)
+   4 |       2027 |   20.6184 |    0.00067857 | 1136 bps (this one 678 bps)
+   5 |       2012 |   20.3897 |    0.00067091 | 1043 bps (this one 670 bps)
+   6 |       1998 |   20.2443 |    0.00066599 | 980 bps (this one 665 bps)
+   7 |       1985 |   20.1076 |    0.00066136 | 934 bps (this one 661 bps)
+   8 |       1924 |   19.7748 |    0.00065028 | 899 bps (this one 650 bps)
+   9 |       1853 |   19.0668 |    0.00062688 | 868 bps (this one 626 bps)
+  10 |       1579 |   17.7866 |    0.00058468 | 840 bps (this one 584 bps)
+  11 |        752 |   12.9204 |    0.00042465 | 802 bps (this one 424 bps)
+  12 |        600 |    6.2913 |    0.00020675 | 753 bps (this one 206 bps)
+
+  final Base price 600 USDC/ETH (tick 212341), Unichain price 30125 USDC/ETH (tick 173187)
+  price ratio base/unichain: 1.99%
+  cumulative delivered/requested: 753 bps
+  worst single top-up: 206 bps

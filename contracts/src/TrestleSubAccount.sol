@@ -3,8 +3,6 @@ pragma solidity ^0.8.37;
 
 import "@openzeppelin/contracts/access/Ownable.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
-import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 
 /// @title Trestle Sub-Account Registry
 /// @notice One deployment serves every user. The canonical per-user
@@ -18,8 +16,6 @@ import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 /// resolved from the cross-chain message payload. That is what lets a
 /// single deployment settle top-ups for any number of users.
 contract TrestleSubAccount is Ownable, ReentrancyGuard {
-    using SafeERC20 for IERC20;
-
     event LowBalanceDetected(address indexed subAccount, uint256 currentBalance, uint256 targetTopUp, uint64 sequence);
     event SubAccountCreated(address indexed subAccount, address mainVault);
     event SubAccountUpdated(address indexed subAccount, uint256 newThreshold);
@@ -163,6 +159,11 @@ contract TrestleSubAccount is Ownable, ReentrancyGuard {
     /// user always debits THAT user's balance and never its own. The
     /// protocol owner is never an operator and can never spend a user's
     /// funds.
+    /// @dev The registry tracks native coin only. The ERC-20 branch used to
+    /// spend from the contract's POOLED token balance, which let any user
+    /// (or any user's operator) spend tokens that belonged to somebody else,
+    /// and it applied the native-balance check to token spends as well — so
+    /// token spends were blocked exactly when a top-up was needed.
     function spend(address subAccount, address recipient, uint256 amount, address token)
         external
         onlySelfOrOperator(subAccount)
@@ -170,6 +171,7 @@ contract TrestleSubAccount is Ownable, ReentrancyGuard {
     {
         require(amount > 0, "Amount must be positive");
         require(recipient != address(0), "Invalid recipient");
+        require(token == address(0), "Token spends are not supported");
         SubAccountConfig storage config = subAccounts[subAccount];
         require(config.isActive, "Sub-account not active");
         // A sub-account that has never been topped up (lastTopUpTime == 0)
@@ -188,18 +190,9 @@ contract TrestleSubAccount is Ownable, ReentrancyGuard {
         require(virtualBalances[subAccount] >= amount, "Insufficient balance");
         require(address(this).balance >= amount, "Insufficient contract balance");
 
-        if (token == address(0)) {
-            virtualBalances[subAccount] -= amount;
-            (bool ok,) = payable(recipient).call{value: amount}("");
-            require(ok, "ETH transfer failed");
-        } else {
-            // The refill asset is the sub-account's native coin. The token
-            // argument identifies the fee/payment asset, but the balance
-            // being monitored is always native coin so the operational
-            // wallet can pay future fees.
-            require(IERC20(token).balanceOf(address(this)) >= amount, "Insufficient token balance");
-            IERC20(token).safeTransfer(recipient, amount);
-        }
+        virtualBalances[subAccount] -= amount;
+        (bool ok,) = payable(recipient).call{value: amount}("");
+        require(ok, "ETH transfer failed");
 
         uint256 currentBalance = virtualBalances[subAccount];
         if (currentBalance < config.threshold) {
@@ -224,9 +217,7 @@ contract TrestleSubAccount is Ownable, ReentrancyGuard {
     /// @notice Updates the caller's own configuration. Every user controls
     /// their own threshold, target, cooldown and daily cap without any
     /// protocol owner transaction.
-    function updateConfig(uint256 newThreshold, uint256 newTarget, uint64 newCooldown, uint64 newMaxDaily)
-        external
-    {
+    function updateConfig(uint256 newThreshold, uint256 newTarget, uint64 newCooldown, uint64 newMaxDaily) external {
         _updateConfig(msg.sender, newThreshold, newTarget, newCooldown, newMaxDaily);
     }
 

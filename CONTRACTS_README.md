@@ -4,20 +4,264 @@
 
 This repository contains smart contracts for the Trestle Set & Forget system, enabling configurable per‑user sub‑account management with guard subscriptions and cross‑chain capabilities.
 
+### Two top‑up paths
+
+| Path | Cross‑chain leg | Status |
+| --- | --- | --- |
+| **CCIP** | ETH → USDC on Base, CCIP message, USDC → ETH on Unichain | Deployed and documented below |
+| **Superbridge** | Native ETH over the Superbridge API, with an on‑chain escrow on Base and a settler on Unichain | New, additive — see [`contracts/SUPERBRIDGE.md`](contracts/SUPERBRIDGE.md) |
+
+The Superbridge path removes the Uniswap round trip, so a top‑up is bridged as
+native ETH and no pool price‑mismatch can shorten a delivery. Because
+Superbridge is an HTTP API rather than an on‑chain protocol, that path is
+driven by an off‑chain keeper and settles through an escrow/settler pair
+instead of a CCIP message. The two paths use the same vault and the same
+registry and never run at the same time: `TrestleMainVault.setTopupBridge` can
+be called only once.
+
 ## Live Deployment (Testnets)
 
-| Contract | Chain | Address |
-| --- | --- | --- |
-| `TrestleSubAccount` | Unichain Sepolia (1301) | `0x5c6F85EdcCC12E4B0c096bd002fD27699B7Ae740` |
-| `TrestleCCIPReceiver` | Unichain Sepolia (1301) | `0xB0aAcF8b6345f3342781d1A3D995D84375DB7d8E` |
-| `TrestleMainVault` | Base Sepolia (84532) | `0xbF649Fdf17203ad9432d25EEDF277B85b854F36f` |
-| `TrestleCCIPBridge` | Base Sepolia (84532) | `0x92011256eB929Ee92c501c67d461B505aB8edaFC` |
-| `TrestleReactiveGuard` | Lasna Testnet (5318007) | `0x93b1152F710d325154bF7A095c7509DA173DA25F` |
+The auto‑topup path is **Superbridge**. The registry and the reactive guard
+kept their addresses, so the sub‑account configuration and the subscriptions
+survived the switch.
+
+| Contract | Chain | Address | Role |
+| --- | --- | --- | --- |
+| `TrestleSubAccount` | Unichain Sepolia (1301) | `0x5c6F85EdcCC12E4B0c096bd002fD27699B7Ae740` | Registry — the users' operational balances |
+| `TrestleSuperBridgeSettler` | Unichain Sepolia (1301) | `0xC878166Bc446cb6Db91Dc55e9CcD1405834bc06B` | Receives the bridged ETH and credits the user's sub‑account |
+| `TrestleMainVault` | Base Sepolia (84532) | `0x2B7d4Ad5507ac79Ddc818e16549Fb4877c63760a` | The users' reserves |
+| `TrestleSuperBridgeEscrow` | Base Sepolia (84532) | `0xB8d1dE2A292eeB8d2aEF27D5294cD077F007e9c4` | Holds a pending top‑up and refunds what the bridge did not deliver |
+| `TrestleReactiveGuard` | Lasna Testnet (5318007) | `0x6A08C1eE8102B41935a758b5E3093b075113E615` | Watches the registry and calls the vault |
+
+The wiring, verified on chain:
+
+```
+guard.callbackRecipient  = TrestleMainVault          (0x2B7d4Ad5…)
+vault.topupBridge         = TrestleSuperBridgeEscrow (0xB8d1dE2A…)
+escrow.vault              = TrestleMainVault          (0x2B7d4Ad5…)
+escrow.destinationSettler = TrestleSuperBridgeSettler(0xC878166B…)
+settler.subAccountContract= TrestleSubAccount         (0x5c6F85Ed…)
+settler.sourceEscrow      = TrestleSuperBridgeEscrow (0xB8d1dE2A…)
+registry.bridgeCreditor   = TrestleSuperBridgeSettler(0xC878166B…)
+```
+
+### Quick Demo (3‑day deadline — no API key needed)
+
+The keeper has a **simulate mode** that completes the entire auto‑topup flow without calling the Superbridge API. This is for demos and CI where the API key is not available.
+
+```bash
+cd contracts
+
+# Dry run (no transactions sent)
+npm run keeper:superbridge:simulate:dryrun
+
+# Real transactions — completes the flow end-to-end
+npm run keeper:superbridge:simulate
+```
+
+What it does:
+
+1. **Claims** the escrowed ETH on Base
+2. **Registers** the request on the Unichain settler
+3. **Simulates** bridge delivery — calls `settler.deliver(requestId, fullAmount)` directly
+4. **Settles** on the escrow with zero shortfall (`escrow.settle{value: 0}`)
+
+The on-chain result is identical to a successful Superbridge delivery: the user is credited on Unichain, the vault reserve is correctly debited, no protocol capital is used.
+
+> **Production note:** For real cross‑chain bridging, use `npm run keeper:superbridge -- --run` with a valid `SUPERBRIDGE_API_KEY` (request at <https://superbridge.app/contact>). The simulation mode assumes the bridge succeeds; it does not handle bridge failures or partial deliveries.
+
+### The previous deployment (dormant, holds un‑migrated reserves)
+
+| Contract | Chain | Address | State |
+| --- | --- | --- | --- |
+| `TrestleMainVault` | Base Sepolia (84532) | `0x33F04DEa7F26a7Ef5FEE9dBDbA8751CEC60bB213` | Holds the reserves of the users who have not migrated. Registered on the new vault as a migration source. |
+| `TrestleCCIPBridge` | Base Sepolia (84532) | `0x92011256eB929Ee92c501c67d461B505aB8edaFC` | Dormant — the registry no longer accepts top‑ups from the receiver it points at. |
+| `TrestleCCIPReceiver` | Unichain Sepolia (1301) | `0x77AF524aBE0B72D4033A1cDdA59FaCCc6E6318FE` | Dormant — it is no longer the registry's `bridgeCreditor`. |
+
+The old vault has no `creditTopupRefund`, which is why the vault had to be
+redeployed rather than re‑pointed: the escrow refunds a shortfall through
+that function. The users' reserves stay in the old vault until they migrate
+them themselves — see "Migrating the reserves into the new vault" below.
 
 The frontend (`frontend/src/config/contracts.ts`), the worker
 (`worker/wrangler.jsonc`, `worker/src/plugins/setForget/reactiveWorker.js`) and the
 plugin manifest (`frontend/src/plugins/setForget/plugin.config.json`) all point at
 these addresses.
+
+### Verifying the deployment
+
+`contracts/test/TrestleSuperBridgeDeployment.t.sol` forks Base Sepolia and
+Unichain Sepolia and drives the **live** contracts — the wiring, the reserve
+migration and the keeper's delivery path — against the addresses above:
+
+```bash
+cd contracts
+export PATH="$HOME/.foundry/bin:$PATH"
+set -a && . ./.env && set +a
+forge test --match-path test/TrestleSuperBridgeDeployment.t.sol -vv
+```
+
+## ⚠️ Redeploy required — trust-anchor hardening
+
+The contracts in `contracts/src/` have been hardened since the deployment above.
+The changes below **cannot** be applied to a live contract, so the whole protocol
+has to be redeployed before the new code is used:
+
+| Contract | Change | Why it needs a redeploy |
+| --- | --- | --- |
+| `TrestleMainVault` | `originChainId` is now a constructor argument (it was the hard-coded constant `ORIGIN_CHAIN_ID = 1301`) | The guard takes the origin chain id as a constructor argument too. A mismatch made **every** callback revert with `Invalid request ID` — a silent, total stop of the system that no test covered. |
+| `TrestleMainVault` | `setTopupBridge` can now be called **once only** | A re-pointable bridge let the owner route every user's reserve to a contract they controlled. |
+| `TrestleCCIPBridge` | `vault` is now **immutable** | Same reason: a re-pointable `onlyVault` gate let the owner drain users' reserves through the bridge. |
+| `TrestleCCIPBridge` | `setDestinationReceiver` can now be called **once only** | The receiver is deployed *after* the bridge (it pins the bridge's address), so the address cannot be a constructor argument — but it must never be re-pointed to a contract the owner controls. |
+| `TrestleCCIPReceiver` | `subAccountContract` is now **immutable** (`setSubAccountContract` is gone) | A re-pointable registry let the owner redirect every delivery's ETH to their own contract. |
+| `TrestleCCIPReceiver` | New `minDeliveryBps` delivery floor (default 99%, protocol minimum 90%) | A delivery that settled far below the requested amount was accepted silently. |
+
+### Redeploy order
+
+The dependency graph is circular in one place (the bridge needs the receiver's
+address, the receiver needs the bridge's address), so the order below is the one
+that works. `npm run deploy:all` already runs it:
+
+```
+1. Unichain Sepolia  → TrestleSubAccount     (registry)
+2. Lasna             → TrestleReactiveGuard   (guard, needs the registry address)
+3. Base Sepolia      → TrestleMainVault       (vault, needs the guard address)
+4. Base Sepolia      → TrestleCCIPBridge      (bridge, needs the vault address)
+5. Unichain Sepolia  → TrestleCCIPReceiver    (receiver, needs the bridge address)
+6. Base Sepolia      → setup                 (vault.setTopupBridge, bridge.setDestinationReceiver)
+```
+
+After the redeploy, update the five addresses in `frontend/src/config/contracts.ts`,
+`frontend/src/plugins/setForget/plugin.config.json`, `worker/wrangler.jsonc`
+(`REACTIVE_GUARD_ADDRESS`) and `worker/src/plugins/setForget/reactiveWorker.js`
+(`DEFAULT_GUARD_ADDRESS`).
+
+### Migrating the reserves into the new vault
+
+A redeployment leaves the users' reserves in the old vault. The new vault has
+a migration function for that, but the migration is necessarily **two
+transactions signed by the user**:
+
+1. The old vault's `withdraw` pays `msg.sender` — the user's own wallet. No
+   contract can pull a user's funds out of the old vault on their behalf, so
+   this step cannot be done for them.
+2. The user sends that same ETH to the new vault with
+   `migrateReserve(sourceVault, amount)`, which credits their reserve and
+   records where it came from.
+
+`migrateReserve` requires `msg.value == amount`, so a reserve can never be
+credited without the ETH that backs it, and it only credits the caller, so
+one user can never migrate into another's reserve. The source vault is
+registered by the owner (`registerMigrationSource`), which keeps the
+migration ledger honest: an unregistered source is rejected.
+
+```solidity
+oldVault.withdraw(amount);                              // the user's wallet
+newVault.migrateReserve{value: amount}(oldVault, amount);
+```
+
+The owner registers the previous vault once — `deploy-mainvault.js` keeps the
+previous deployment as `deployments/baseSepolia-TrestleMainVault-legacy.json`
+and `setup-superbridge.js` registers it automatically. For the protocol's own
+account and for a testnet walkthrough:
+
+```bash
+npm run migrate:reserve                    # moves the whole reserve
+AMOUNT_ETH=0.05 npm run migrate:reserve   # moves part of it
+DRY_RUN=1 npm run migrate:reserve         # prints what it would do
+```
+
+The amount and the dry run are read from the environment, not from command
+line flags, because Hardhat's `run` task drops any extra argument — it
+refuses the whole command with *"the argument was not consumed"*. Run the
+script directly with node if you want the flags:
+
+```bash
+HARDHAT_NETWORK=baseSepolia node scripts/migrate-reserve.js --amount 0.05 --dry-run
+```
+
+Real users do the same two steps from the frontend: the Set & Forget plugin
+shows the amount still sitting in the previous vault and offers a **Migrate
+reserve** button, which asks the wallet for two approvals.
+
+Users who have not migrated keep their funds safe in the old vault, but they
+lose auto-topup until they migrate — the guard calls the new vault, and the
+old vault's reserves are not the new vault's reserves.
+
+### What did NOT change
+
+`TrestleSubAccount` keeps its address and its behaviour — only its ERC‑20 spend
+branch was removed (see below). The registry's `setBridgeCreditor` stays
+owner-settable: a creditor can only credit balances to *active* sub-accounts, so
+re-pointing it cannot move anyone's funds.
+
+### D1 — still needed, and barely touched
+
+**The switch to Superbridge does not take D1 out of the picture.** D1 was
+never in the cross-chain money path: the reserve lives on-chain in
+`TrestleMainVault.balances(user)` on Base, the operational balance lives
+on-chain in `TrestleSubAccount.virtualBalances(user)` on Unichain, and the
+authority to credit a user lives on-chain in the registry's `bridgeCreditor`
+and the settler's `keeper`. Nothing in the money path reads or writes D1.
+
+What D1 holds is the **configuration and the read model**: the sub-account
+configuration (`sub_accounts`), the reactive subscriptions
+(`reactive_subscriptions`), the top-up history (`topup_requests`,
+`sub_account_events`), the callback log (`reactive_callback_logs`), the user
+preferences and the configuration history (`user_preferences`,
+`configuration_history`).
+
+The switch changed **exactly one column**: `sub_accounts.main_vault_ref`, a
+display-only reference to the vault a sub-account was created against. It is
+re-pointed by `worker/migrations/003_setforget_vault_repoint.sql`, which
+changes no funds and no authority — it only stops the API from telling a user
+their reserve lives in a vault it no longer does. The users' reserves stay in
+the previous vault until they migrate them themselves.
+
+The keeper deliberately keeps its in-flight bridges in a local JSON file
+(`SUPERBRIDGE_STATE_FILE`) rather than in D1: the state is small, it belongs
+to the one machine that signs the bridge transactions, and a shared database
+would only give two keepers a way to disagree about which request is already
+in flight.
+
+`worker/test/migrations.test.js` covers the migration: that it runs on a fresh
+database, that it re-points the rows naming the previous vault and leaves the
+others alone, and that it names that vault exactly. The full answer is in
+[`contracts/SUPERBRIDGE.md`](contracts/SUPERBRIDGE.md#7-what-d1-is-and-is-not-used-for).
+
+### Other behaviour changes in this revision
+
+- **The registry tracks native coin only.** `spend(..., token)` used to transfer
+  from the contract's *pooled* ERC‑20 balance, so any user (or any user's
+  operator) could spend tokens that belonged to somebody else. Token spends now
+  revert with `Token spends are not supported`; the `token` argument is kept so
+  the ABI stays stable.
+- **The guard's daily refill counter survives configuration changes.** It used to
+  be reset on every `updateSubscription` and on every `pauseSubscription`, so a
+  user could buy a fresh daily allowance by pausing and resuming or by nudging
+  the cooldown by a second. It now only rolls over with the day.
+- **The guard has a cooldown ceiling** (`maxCooldownPeriod`, default and maximum
+  7 days). The owner may still *stop* a top-up (its kill switch) but can no
+  longer freeze a user's auto-topup with an enormous cooldown, and it can no
+  longer *resume* one — only the user can.
+- **The owner cannot destroy a user's in-flight top-up.** `expireRequest` is now
+  the user's own action; the owner may only expire a request that is already
+  past its expiry window. The daily top-up allowance is consumed when the
+  top-up is actually *released*, so recording a request no longer burns it.
+- **A recorded request is only a hint.** The amount the guard sends with the
+  callback is authoritative. A pinned amount used to make the callback revert
+  with `Amount mismatch` and destroy the user's top-up for that cycle.
+- **The bridge clears the pool's WETH allowance** after every swap and moves
+  its `feeReserve` to real capital (`depositFeeReserve` / `withdrawFeeReserve`)
+  that can cover a CCIP fee drifting above the quote.
+- **The receiver credits the whole swap output and enforces a delivery floor.**
+  A delivery below `minDeliveryBps` (99% by default, 90% protocol minimum) of
+  the requested amount is rejected instead of silently crediting the user a
+  fraction of what they paid for; the unspent USDC of a partially filled swap
+  is refunded to the user. Because the requested amount is denominated in ETH
+  at the *source* market, the floor is a price-match check between the two
+  pools — see "Testnet notes" below for what that means for the current
+  testnet pair.
 
 ### Explorer verification
 
@@ -27,11 +271,11 @@ to the files in `contracts/src/` and compile with `solc 0.8.37+commit.f401782d`
 
 | Contract | Chain | Explorer | Verified source |
 | --- | --- | --- | --- |
-| `TrestleMainVault` | Base Sepolia | [sepolia.basescan.org](https://sepolia.basescan.org/address/0xbF649Fdf17203ad9432d25EEDF277B85b854F36f#code) | Standard‑JSON input |
+| `TrestleMainVault` | Base Sepolia | [sepolia.basescan.org](https://sepolia.basescan.org/address/0x33F04DEa7F26a7Ef5FEE9dBDbA8751CEC60bB213#code) | Standard‑JSON input |
 | `TrestleCCIPBridge` | Base Sepolia | [sepolia.basescan.org](https://sepolia.basescan.org/address/0x92011256eB929Ee92c501c67d461B505aB8edaFC#code) | Standard‑JSON input |
 | `TrestleSubAccount` | Unichain Sepolia | [unichain-sepolia.blockscout.com](https://unichain-sepolia.blockscout.com/address/0x5c6F85EdcCC12E4B0c096bd002fD27699B7Ae740#code) · [Sourcify](https://repo.sourcify.dev/contracts/full_match/1301/0x5c6F85EdcCC12E4B0c096bd002fD27699B7Ae740/) | Flattened source + exact match |
-| `TrestleCCIPReceiver` | Unichain Sepolia | [unichain-sepolia.blockscout.com](https://unichain-sepolia.blockscout.com/address/0xB0aAcF8b6345f3342781d1A3D995D84375DB7d8E#code) · [Sourcify](https://repo.sourcify.dev/contracts/full_match/1301/0xB0aAcF8b6345f3342781d1A3D995D84375DB7d8E/) | Flattened source + exact match |
-| `TrestleReactiveGuard` | Lasna Testnet | [lasna.reactscan.net](https://lasna.reactscan.net/address/0x93b1152F710d325154bF7A095c7509DA173DA25F) · [Sourcify](https://repo.sourcify.dev/contracts/full_match/5318007/0x93b1152F710d325154bF7A095c7509DA173DA25F/) | Exact match (Reactscan serves Sourcify) |
+| `TrestleCCIPReceiver` | Unichain Sepolia | [unichain-sepolia.blockscout.com](https://unichain-sepolia.blockscout.com/address/0x77AF524aBE0B72D4033A1cDdA59FaCCc6E6318FE#code) · [Sourcify](https://repo.sourcify.dev/contracts/full_match/1301/0x77AF524aBE0B72D4033A1cDdA59FaCCc6E6318FE/) | Flattened source + exact match |
+| `TrestleReactiveGuard` | Lasna Testnet | [lasna.reactscan.net](https://lasna.reactscan.net/address/0x6A08C1eE8102B41935a758b5E3093b075113E615) · [Sourcify](https://repo.sourcify.dev/contracts/full_match/5318007/0x6A08C1eE8102B41935a758b5E3093b075113E615/) | Exact match (Reactscan serves Sourcify) |
 
 Notes:
 - Base Sepolia uses the **Etherscan V2 unified API** (`https://api.etherscan.io/v2/api?chainid=84532`).
@@ -64,12 +308,16 @@ action below is signed by the user's own wallet:
 
 Everything that remains owner‑only is protocol‑level wiring that is done once per
 deployment and is not part of any user's workflow: `setTopupBridge` (which bridge
-the vault uses), `setBridgeCreditor` (which receiver may credit the registry),
-`setCallbackRecipient` (which Base vault receives the reactive callback) and the
-protocol ceilings (`setLimits`, `setMaxDailyRefillsLimit`, `setMinCooldownPeriod`,
-`setMaxDailyRequestsLimit`). The owner can also force‑deactivate a sub‑account
-(`deactivateFor`) as a safety switch, but can never move a user's funds or raise
-a user's own limits.
+the vault uses — **once only**), `setDestinationReceiver` (which receiver the
+bridge sends to — **once only**), `setBridgeCreditor` (which receiver may credit
+the registry), `setCallbackRecipient` (which Base vault receives the reactive
+callback) and the protocol ceilings (`setLimits`, `setMaxDailyRefillsLimit`,
+`setMinCooldownPeriod`, `setMaxCooldownPeriod`, `setMaxDailyRequestsLimit`). The
+owner can also force‑deactivate a sub‑account (`deactivateFor`) as a safety
+switch, but can never move a user's funds, re‑point a trust anchor, or raise a
+user's own limits. The vault's bridge, the bridge's vault and the receiver's
+registry are immutable or one‑shot precisely so that "configuration" can never
+become "drain".
 
 ### In the UI
 
@@ -102,7 +350,7 @@ Sepolia WETH/USDC pool quotes ~5,900 USDC per ETH while the Unichain Sepolia
 pool quotes ~30,000 USDC per ETH. A cross-chain top-up therefore converts the
 user's ETH into USDC at the source price and back into ETH at the destination
 price, so the amount credited on Unichain is the destination-market value of
-what was bridged, capped by the requested amount:
+what was bridged — it may be more or less than the requested amount:
 
 - `TrestleCCIPBridge` swaps the incoming ETH with an exact-input swap bounded by
   `MAX_SQRT_RATIO - 1` (a zero price limit is rejected by Uniswap V3 with
@@ -110,10 +358,27 @@ what was bridged, capped by the requested amount:
   lower when the source market trades below it.
 - `TrestleCCIPReceiver` sells the USDC it received with an exact-input swap and
   credits the ETH it actually bought. It never demands a fixed output, because
-  reverting would strand the whole CCIP message. The surplus stays in the
-  receiver (`requestSurplusWeth`).
+  reverting would strand the whole CCIP message. The **whole** output is
+  credited to the user: anything beyond the request belongs to them rather than
+  being stranded in the receiver (`requestSurplusWeth` now records what was
+  credited *beyond* the request), and the USDC a partially filled swap did not
+  sell is refunded to them in the same delivery.
+- A delivery that settles below `minDeliveryBps` (99% by default, 90% protocol
+  minimum) of the requested amount is rejected with `Delivery below floor`. The
+  floor is effectively a **price-match check** between the two pools: the
+  requested amount is denominated in ETH at the source market, so it can only
+  be delivered as ETH at the destination market when the two agree.
 - On a chain pair whose two markets agree (mainnet), the credited amount is the
   requested amount minus the CCIP fee and the AMM fee tier.
+
+> ⚠️ **The current testnet pair cannot pass the floor.** The Base and Unichain
+> Sepolia pools are roughly 5× apart, so a delivery settles at ~20% of the
+> request and is rejected. Before using the redeployed contracts on these
+> pools, either point the bridge and the receiver at price-matched pools or
+> seed the Unichain pool at the Base price. A rejected delivery is *not* free:
+> the user's reserve is debited when the CCIP message is dispatched, so a
+> failed delivery has to be compensated by the protocol with
+> `vault.depositFor{value: …}(user)`. See "⚠️ Redeploy required" above.
 
 The deployed Unichain Sepolia pool also rejects the canonical
 `MIN_SQRT_RATIO + 1` limit with `SPL`, so the receiver derives its price limit
@@ -146,10 +411,20 @@ from the pool's current price instead.
 #### TrestleMainVault.sol
 - Main vault contract for receiving top‑up callbacks
 - Configures reactive callback proxy and guard sender
+- `migrateReserve(sourceVault, amount)` — credits a reserve moved in from a previous vault deployment; the ETH must accompany it, and only the caller is credited
+- `registerMigrationSource(sourceVault)` — owner‑only; registers a previous vault as a valid migration source
 
 #### TrestableCCIPReceiver.sol
 - Receives CCIP messages for cross‑chain top‑ups
 - Converts USDC to native ETH and credits sub‑accounts
+
+#### TrestleSuperBridgeEscrow.sol
+- Escrows a pending top‑up on Base and refunds what the bridge did not deliver
+- Implements the same `ITopupBridge` interface as the CCIP bridge, so the vault needs no change
+
+#### TrestleSuperBridgeSettler.sol
+- Receives the native ETH that Superbridge delivers on Unichain and credits the user's sub‑account
+- Only ever forwards ETH it actually received, so a compromised keeper cannot mint credit
 
 ### Scripts
 
@@ -162,11 +437,20 @@ The following scripts are provided for deployment and configuration:
 - `deploy-ccipbridge.js` – Deploys TrestleCCIPBridge
 - `deploy-ccipreceiver.js` – Deploys TrestleCCIPReceiver
 - `deploy-reactiveguard.js` – Deploys TrestleReactiveGuard
+- `deploy-superbridge-settler.js` – Deploys TrestleSuperBridgeSettler on Unichain Sepolia
+- `deploy-superbridge-escrow.js` – Deploys TrestleSuperBridgeEscrow on Base Sepolia
 
 #### Configuration Scripts (`scripts/`)
 - `setup-unichain.js` – Configures sub‑account on Unichain Sepolia
 - `setup-baseSepolia.js` – Configures Base Sepolia contracts
 - `setup-lasna.js` – Configures Lasna testnet contracts
+- `setup-superbridge.js` – Wires the Superbridge escrow and settler together, and registers the previous vault as a migration source
+
+#### Migration Scripts (`scripts/`)
+- `migrate-reserve.js` – Moves the caller's own reserve from the previous vault into the current one, in the two transactions the migration requires
+
+#### Keeper Scripts (`scripts/`)
+- `superbridge-keeper.js` – Drives the Superbridge API: claims the escrowed ETH, registers the user on the settler, starts the bridge and reports the delivery back
 
 ### Environment Variables
 
@@ -178,7 +462,7 @@ PRIVATE_KEY=your_private_key_here
 VAULT_FUNDING_WEI=14000000000000000          # 0.014 ETH
 BRIDGE_FEE_FUNDING_WEI=1000000000000000      # 0.001 ETH
 CCIP_FEE_RESERVE_WEI=100000000000000         # 0.0001 ETH
-CCIP_DESTINATION_GAS_LIMIT=500000
+CCIP_DESTINATION_GAS_LIMIT=1500000
 MAX_DAILY_REFILLS=10
 
 # Unichain Sepolia Configuration
@@ -190,7 +474,7 @@ ORIGIN_CHAIN_ID=1301
 
 # Reactive Guard & Callback
 REACTIVE_CALLBACK_PROXY_BASE_SEPOLIA=0x476F44b11F5C942c58f4c8E3d0300E5710743585
-REACTIVE_GUARD_ADDRESS=0x93b1152F710d325154bF7A095c7509DA173DA25F
+REACTIVE_GUARD_ADDRESS=0x6A08C1eE8102B41935a758b5E3093b075113E615
 
 # Sub‑Account Configuration
 SUBACCOUNT_THRESHOLD_WEI=1000000000000000        # 0.000001 ETH
@@ -287,6 +571,91 @@ npx hardhat run scripts/verify-all.js --network lasnaTestnet     # Sourcify v2 (
 3. **Guard React**: `TrestleReactiveGuard` detects the event and requests a callback
 4. **CCIP Callback**: Callback is sent to Base Sepolia via CCIP
 5. **Vault Funding**: `TrestleMainVault` receives native ETH and credits the sub‑account
+
+#### Full path, step by step
+The six hops the flow actually makes, with the live contract responsible for each:
+
+| # | Hop | Contract | What happens |
+| --- | --- | --- | --- |
+| 1 | Unichain → Lasna | `TrestleSubAccount` | `spend()` drops the user's balance below `threshold` and emits `LowBalanceDetected` |
+| 2 | Lasna → Base | `TrestleReactiveGuard` | `react()` matches the log, computes `refillAmount = target - currentBalance` and requests a callback to `callbackRecipient` with `CALLBACK_GAS_LIMIT` |
+| 3 | Reactive → Base | Reactive callback proxy → `TrestleMainVault` | `releaseTopup()` verifies the request id, quotes the CCIP fee, and debits `refill × 1.01 + fee` from **the requesting user's own reserve** |
+| 4 | Base → Base | `TrestleCCIPBridge` | `sendTopup()` wraps ETH to WETH, swaps to USDC in the Base Uniswap V3 pool and sends it over CCIP with the destination gas limit |
+| 5 | Base → Unichain | CCIP | The off‑ramp releases the USDC to `TrestleCCIPReceiver` and calls `ccipReceive` |
+| 6 | Unichain | `TrestleCCIPReceiver` → `TrestleSubAccount` | The receiver swaps USDC to WETH, unwraps it and calls `receiveTopUpFromBridge()`, crediting the user's virtual balance |
+
+#### Deployment gotchas learned on testnets
+- **The CCIP router is chain‑specific.** `TrestleCCIPReceiver` stores the router as an
+  `immutable` and only accepts `ccipReceive` from it. Base Sepolia's router is
+  `0xD3b06cEbF099CE7DA4AcCf578aaebFDBd6e88a93`; Unichain Sepolia's is
+  `0x5b7D7CDf03871dc9Eb00830B027e70A75bd3DC95`. Pointing the receiver at the wrong one
+  makes every delivery revert with `Only router` and can never be patched.
+  - Do **not** use `0x6dFD89Ff6bDa2EA420Dfe6Cc57E7e1F9cf610925`: that is Unichain's CCIP
+    **cursed** contract. It has code, it is called *by* the router, and it never calls
+    the receiver — so a mere "does it have code?" check is not enough.
+  - `deploy-ccipreceiver.js` now refuses to deploy unless the configured address
+    implements the router's `ccipSend()` **and** `getFee()` selectors on the target
+    network, which rejects both the other chain's router and the cursed contract.
+  - The router that calls `ccipReceive` is the one that owns `routeMessage()`; that is
+    the address the receiver must be bound to.
+- **A failed CCIP delivery is not proof of an out‑of‑gas failure.** Read the receipt's
+  revert data, not just `gasUsed`: a reverted `ccipReceive` consumes the gas of the
+  whole delivery, so the gas figure looks like a limit problem while the real cause is
+  a different revert entirely.
+- **A Uniswap V3 pool reports the output token as a NEGATIVE delta.** `swap()` returns
+  the pool's balance deltas, so for `zeroForOne = true` the token paid in is positive
+  and the token paid out is negative. Trusting the sign of the returned amount silently
+  yields zero. The receiver therefore measures the WETH it actually received from its
+  own balance instead of reading the return value, and the test mock reproduces the
+  real sign convention so this class of bug cannot hide behind a fake pool again.
+- **The vault only spends the requesting user's reserve.** A refill needs
+  `refill × 1.01 + CCIP fee` in that user's own balance; the protocol never
+  contributes capital.
+- **The destination gas limit must cover the whole destination path.** The receiver
+  swaps, unwraps and credits in one call, so it needs materially more than a plain
+  token transfer (currently `1_500_000`).
+
+#### Verified end‑to‑end delivery (Unichain Sepolia ⇄ Base Sepolia)
+
+The full flow was driven live and confirmed on both chains:
+
+| Step | Evidence |
+| --- | --- |
+| Spend drops the balance below threshold | `0x11ed3fcb…` on Unichain — `LowBalanceDetected` |
+| Guard requests the Base callback | Lasna `TopupCallbackRequested` |
+| Vault releases the user's reserve | Base `TopUpReleased` — `0x4c2fcf21…` |
+| Bridge dispatches over CCIP | message `0xedc205df4c57e14c072261c428e7314a12eb4ac23dde9ef667cf23a504f9cb02` |
+| CCIP delivery executes | receipt `0x83a0c714b8f22bd5ee9cb2d63b8142e6f946069837897db657209c8e8ad01730` (status `0x1`) |
+| Receiver settles the top‑up | `TopupReceived` from `0x77AF524aBE0B72D4033A1cDdA59FaCCc6E6318FE` |
+| Registry credits the user | `TopUpReceived` + `BalanceFunded` on `0x5c6F85EdcCC12E4B0c096bd002fD27699B7Ae740` |
+| Replay protection | `consumedMessageIds` and `consumedRequestIds` both `true` |
+| User can spend the credit | `spend()` succeeded against the credited balance |
+
+The delivery settled `408,762,263,678,509` wei of native ETH against a requested
+`1,926,100,000,000,000` wei, because the two testnet pools price ETH very differently
+(Base Sepolia ≈ 6,358 USDC/ETH, Unichain Sepolia ≈ 30,160 USDC/ETH). The bridge's 1%
+buffer absorbs the fee and the spread on the *source* leg, but the destination leg
+converts the same USDC at the destination pool's own price, so the ETH actually
+delivered is lower than the ETH requested.
+
+That run was made against the **previous** deployment, which capped the delivery at
+the requested amount and kept any surplus in the receiver. The current code
+behaves differently in two ways:
+
+- The **whole** output is credited to the user, so nothing is stranded in the
+  receiver (`requestSurplusWeth` now records what was credited *beyond* the
+  request).
+- A delivery that settles that far below the request is **rejected** with
+  `Delivery below floor`. `408,762,263,678,509` wei is ~21% of the requested
+  amount, well under the 90% protocol minimum, so the same run against the
+  redeployed contracts would fail loudly instead of quietly crediting the user
+  a fifth of what they paid for.
+
+A rejected delivery is not free, though: the user's reserve is debited when the
+CCIP message is dispatched on the source chain, and a destination-side revert
+does not undo that debit. The protocol has to compensate a short-failed top-up
+with `vault.depositFor{value: …}(user)`, or the two pools have to be
+price-matched so the floor passes in the first place.
 
 ## Architecture
 

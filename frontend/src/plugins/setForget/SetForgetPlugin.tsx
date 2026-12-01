@@ -55,6 +55,10 @@ const SetForgetPlugin: React.FC = () => {
   // the registry, the vault and the guard in one go.
   const [activeTab, setActiveTab] = useState<'subaccounts' | 'configuration'>('configuration');
   const [message, setMessage] = useState<string | null>(null);
+  // A failed read is surfaced instead of being rendered as a zeroed state:
+  // a funded user must never be shown "Reserve 0 ETH" without an error.
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [onchainError, setOnchainError] = useState<string | null>(null);
 
   // Live on-chain state for the connected user (their own funds only).
   const [onchain, setOnchain] = useState<OnchainState>(EMPTY_ONCHAIN_STATE);
@@ -79,6 +83,7 @@ const SetForgetPlugin: React.FC = () => {
     createSubAccount: createSubAccountOnchain,
     depositReserve,
     withdrawReserve,
+    migrateReserve,
     fundOperationalWallet,
     withdrawOperational,
     setDailyRequestLimit,
@@ -114,25 +119,20 @@ const SetForgetPlugin: React.FC = () => {
     }
   }, [walletAddress]);
 
-  useEffect(() => {
-    (async () => {
-      const data = await loadSubAccounts();
-      await loadReactiveStatus();
-      if (data?.length) {
-        await ensureSubscriptions(data);
-      }
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   const loadSubAccounts = useCallback(async () => {
     try {
       setIsLoading(true);
+      setLoadError(null);
       const data = await fetchSubAccountsFn();
       setSubAccounts(data);
       return data;
     } catch (error) {
+      // A failed list is not an empty list: the user must be able to tell
+      // "the API is unreachable" from "you have no sub-accounts".
       console.error('Failed to load sub-accounts:', error);
+      setLoadError(error instanceof Error ? error.message : 'Failed to load sub-accounts');
+      setSubAccounts([]);
+      return [];
     } finally {
       setIsLoading(false);
     }
@@ -147,18 +147,40 @@ const SetForgetPlugin: React.FC = () => {
     }
   }, [setupSubscription]);
 
+  useEffect(() => {
+    (async () => {
+      const data = await loadSubAccounts();
+      await loadReactiveStatus();
+      if (data?.length) {
+        await ensureSubscriptions(data);
+      }
+    })();
+    // The list belongs to the connected wallet, so it is reloaded when the
+    // wallet changes. Otherwise the previous account's rows stay on screen
+    // and every action on them is rejected by the worker.
+  }, [walletAddress, loadSubAccounts, loadReactiveStatus, ensureSubscriptions]);
+
   // Read the user's live on-chain state (their own reserve, sub-account and
   // guard subscription) straight from the contracts.
   const refreshOnchain = useCallback(async () => {
     if (!walletAddress) {
       setOnchain(EMPTY_ONCHAIN_STATE);
+      setOnchainError(null);
       return;
     }
     try {
       const state = await refreshOnchainState();
       setOnchain(state);
+      setOnchainError(null);
     } catch (error) {
       console.error('Failed to read on-chain state:', error);
+      // Keep the last known state but tell the user it is stale. Rendering the
+      // zeroed default would make a funded account look empty.
+      setOnchainError(
+        error instanceof Error
+          ? `Could not read your on-chain state: ${error.message}`
+          : 'Could not read your on-chain state'
+      );
     }
   }, [walletAddress, refreshOnchainState]);
 
@@ -323,6 +345,30 @@ const SetForgetPlugin: React.FC = () => {
       setIsTxPending(false);
     }
   }, [withdrawReserve, reserveAmount, refreshOnchain]);
+
+  /**
+   * Move the reserve the user has not migrated out of the previous vault yet.
+   *
+   * This is two wallet transactions — the previous vault withdraws to the
+   * user's own address, then the user sends the same ETH to the current
+   * vault — so the wallet will ask for two approvals.
+   */
+  const handleMigrateReserve = useCallback(async () => {
+    try {
+      setIsTxPending(true);
+      // Only what the previous vault actually holds can be withdrawn: its
+      // ledger can promise more than the vault has, and a withdrawal of the
+      // recorded amount reverts with "Transfer failed".
+      const amount = onchain.legacyMigratableBalance;
+      await migrateReserve(amount);
+      setMessage(`Migrated ${formatEth(amount)} ETH from the previous vault`);
+      await refreshOnchain();
+    } catch (err: any) {
+      setMessage(err?.shortMessage || err?.message || 'Failed to migrate the reserve');
+    } finally {
+      setIsTxPending(false);
+    }
+  }, [migrateReserve, onchain.legacyMigratableBalance, refreshOnchain, formatEth]);
 
   /** Fund the user's own operational wallet on the Unichain registry. */
   const handleFundOperational = useCallback(async () => {
@@ -529,6 +575,39 @@ const SetForgetPlugin: React.FC = () => {
                 <p className="text-[10px] text-gray-500">Operational (ETH)</p>
               </div>
             </div>
+            {onchain.legacyReserveBalance > 0n && (
+              <div className="rounded-lg bg-amber-50 border border-amber-200 p-2 mb-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <p className="text-[11px] font-medium text-amber-800">
+                      {formatEth(onchain.legacyReserveBalance)} ETH is still in the previous vault
+                    </p>
+                    <p className="text-[10px] text-amber-700">
+                      Migrate it to use auto-topup on the new deployment.
+                    </p>
+                    {onchain.legacyReserveShortfall > 0n && (
+                      <p className="text-[10px] text-amber-700">
+                        {formatEth(onchain.legacyReserveShortfall)} ETH of that is already spent
+                        by the previous vault and cannot be moved —{' '}
+                        {formatEth(onchain.legacyMigratableBalance)} ETH can be migrated.
+                      </p>
+                    )}
+                  </div>
+                  <button
+                    onClick={handleMigrateReserve}
+                    disabled={
+                      isTxPending || !walletAddress || onchain.legacyMigratableBalance <= 0n
+                    }
+                    className="text-[11px] px-2 py-1 bg-amber-500 text-white rounded font-medium hover:bg-amber-600 transition disabled:opacity-50 whitespace-nowrap"
+                  >
+                    Migrate reserve
+                  </button>
+                </div>
+              </div>
+            )}
+            {onchainError && (
+              <p className="text-[11px] text-red-600 mb-3">{onchainError}</p>
+            )}
             <dl className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] mb-3">
               <div className="flex justify-between gap-2">
                 <dt className="text-gray-500">Sub-account</dt>
@@ -754,6 +833,20 @@ const SetForgetPlugin: React.FC = () => {
 
             {isLoading ? (
               <p className="text-center text-gray-400 text-sm py-4">Loading sub-accounts...</p>
+            ) : loadError ? (
+              <div className="text-center py-4">
+                <p className="text-sm text-red-600">{loadError}</p>
+                <p className="text-xs text-gray-400 mt-1">
+                  The sub-account list could not be loaded. Your configuration
+                  is unchanged — this is a read failure, not an empty list.
+                </p>
+                <button
+                  onClick={loadSubAccounts}
+                  className="mt-2 text-xs text-emerald-600 hover:underline"
+                >
+                  Try again
+                </button>
+              </div>
             ) : subAccounts.length === 0 ? (
               <div className="text-center py-4">
                 <p className="text-sm text-gray-400">No sub-accounts configured yet.</p>
