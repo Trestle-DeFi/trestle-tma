@@ -2,6 +2,7 @@
 
 **Reactive Omni Buildathon · Track: Set It and Forget It**
 Repository: https://github.com/Trestle-DeFi/trestle-tma
+Short version: [`DEMO_README.md`](DEMO_README.md)
 
 A sub-account that runs out of ETH tops itself up — without a bot watching it,
 without a cron job, and without the protocol putting up the money. The user
@@ -375,7 +376,7 @@ cd contracts
 forge test                      # 201 tests: escrow, settler, vault, migration, end-to-end, live-deployment fork tests
 node --test test/superbridge-keeper.test.js   # 25 tests: quote selection, activity parsing, chain checks
 cd ../frontend && npx vitest run             # 116 tests
-cd ../worker   && npm test                    # 16 tests
+cd ../worker   && npm test                    # 19 tests
 ```
 
 The end-to-end suite (`contracts/test/TrestleSuperBridgeEndToEnd.t.sol`) plays
