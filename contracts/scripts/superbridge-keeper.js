@@ -75,6 +75,21 @@ async function waitForRegistration(settler, requestId, attempts = 15) {
   throw new Error(`the settler did not show the registration for ${shortId(requestId)} in time`);
 }
 
+/// Waits until the settler can see the ETH that arrived. The public RPC may
+/// lag behind the node that mined the transfer, and a delivery sent before
+/// the arrival is visible is rejected with "Insufficient received ETH" even
+/// though the ETH is on its way.
+async function waitForReceived(settler, amount, attempts = 15) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const received = await settler.totalReceived();
+    if (received >= amount) return received;
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  throw new Error(
+    `the settler did not show ${ethers.formatEther(amount)} ETH of received ETH in time`,
+  );
+}
+
 /// Simulates a successful bridge delivery without calling Superbridge.
 /// Used for demos when no API key is available.
 async function simulateBridgeDelivery(escrow, settler, targetKeeper, state, dryRun) {
@@ -149,6 +164,9 @@ async function simulateBridgeDelivery(escrow, settler, targetKeeper, state, dryR
       console.log(`    simulated delivery sent: ${deliveryTx.hash}`);
     }
 
+    // The settler only counts the ETH once it can see it.
+    await waitForReceived(settler, amount);
+
     // Credit the user on Unichain with the full amount.
     const expectation2 = await settler.expectations(requestId);
     if (!expectation2.delivered) {
@@ -196,6 +214,7 @@ const SETTLER_ABI = [
   "function register(bytes32 requestId, address subAccount, uint256 expectedAmount)",
   "function deliver(bytes32 requestId, uint256 actualAmount)",
   "function expectations(bytes32 requestId) view returns (address subAccount, uint256 expectedAmount, bool delivered)",
+  "function totalReceived() view returns (uint256)",
 ];
 
 const STATUS_PENDING = 0n;
