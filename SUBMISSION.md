@@ -16,11 +16,9 @@ cross-chain callback that pays the top-up out of the user's own reserve.
 
 ## Watch it run
 
-![A live Set & Forget run: the user spends on Unichain Sepolia, the Reactive Network reacts on Lasna, the callback lands on Base Sepolia, the keeper finishes the cross-chain leg and the user's balance is back at the 0.002 ETH target](docs/set-and-forget-demo.gif)
-
-*A real run on the live deployment — 2026‑12‑02, 10:21–10:22 UTC. Every
-transaction hash in it is listed in §4. The video script and the submission
-checklist are in [`DEMO.md`](DEMO.md).*
+*A real run on the live deployment — 2026‑12‑02, 10:21:31–10:22:07 UTC,
+captured as a 54‑second GIF. Every transaction hash in it is listed in §4, and
+the run is broken down transaction by transaction below.*
 
 ---
 

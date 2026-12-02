@@ -15,11 +15,11 @@
 
 ## Set & Forget — the buildathon build in 54 seconds
 
-![A live Set & Forget run: the user spends on Unichain Sepolia, the Reactive Network reacts on Lasna, the callback lands on Base Sepolia, the keeper finishes the cross-chain leg and the user's balance is back at the 0.002 ETH target](docs/set-and-forget-demo.gif)
-
-*A real run on the live deployment (2026‑12‑02). Every transaction hash it
-contains is listed in [`SUBMISSION.md`](SUBMISSION.md); the video script and
-the submission checklist are in [`DEMO.md`](DEMO.md).*
+*A real run on the live deployment (2026‑12‑02), captured as a 54‑second GIF:
+the user spends on Unichain Sepolia, the Reactive Network reacts on Lasna, the
+callback lands on Base Sepolia, the keeper finishes the cross‑chain leg, and
+the user's balance is back at the 0.002 ETH target. Every transaction hash it
+contains is listed in [`SUBMISSION.md`](SUBMISSION.md).*
 
 **Legal Disclaimer:** Trestle DeFi (trestle.website) is an independent Web3 ecosystem. We are not affiliated with the Celestia-based "Trestle Protocol" bridge project or any of its subsidiaries.
 
