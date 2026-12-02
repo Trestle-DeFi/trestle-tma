@@ -32,6 +32,10 @@ const UNICHAIN = {
   chainId: 1301,
 };
 
+/// The floor for the callback-fee reserve held at the Reactive callback proxy.
+/// It matches `CALLBACK_FEE_RESERVE` in `contracts/src/TrestleMainVault.sol`.
+const CALLBACK_FEE_RESERVE = ethers.parseEther("0.005");
+
 function readDeployment(path) {
   return JSON.parse(fs.readFileSync(path, "utf8"));
 }
@@ -99,6 +103,56 @@ async function setupBaseSepolia() {
   console.log(`Destination settler: ${await escrowContract.destinationSettler()}`);
 
   await registerMigrationSource(vaultContract, vaultDeployment);
+  await fundCallbackFeeReserve(vault, vaultDeployment);
+}
+
+/// The Reactive callback proxy charges its fee *after* the callback returns,
+/// and it takes that fee from a per-contract reserve held at the proxy — not
+/// from the callback target's own balance.
+///
+/// A vault deployed from the current source funds that reserve itself before
+/// every release and debits it from the requesting user's reserve. A vault
+/// deployed before that fix does not, so the proxy would take the fee out of
+/// the vault's ETH — which is the users' reserves behind it. This tops the
+/// reserve up to the same floor the vault source uses, so the fee can never
+/// reach a user's reserve.
+async function fundCallbackFeeReserve(vault, vaultDeployment) {
+  console.log("\n=== Funding the callback-fee reserve at the Reactive callback proxy ===");
+  const proxyAddress = process.env.REACTIVE_CALLBACK_PROXY_BASE_SEPOLIA || vaultDeployment.callbackProxy;
+  if (!proxyAddress) {
+    console.log(
+      "No callback proxy is configured — set REACTIVE_CALLBACK_PROXY_BASE_SEPOLIA to fund the reserve.",
+    );
+    return;
+  }
+
+  const [deployer] = await ethers.getSigners();
+  const proxy = new ethers.Contract(
+    proxyAddress,
+    ["function reserves(address contract_) view returns (uint256)", "function depositTo(address contract_) payable"],
+    deployer,
+  );
+
+  const current = await proxy.reserves(vault);
+  console.log(`Reserve held for the vault at the proxy: ${ethers.formatEther(current)} ETH`);
+  if (current >= CALLBACK_FEE_RESERVE) {
+    console.log("The reserve is already at the floor — nothing to do.");
+    return;
+  }
+
+  const missing = CALLBACK_FEE_RESERVE - current;
+  const balance = await ethers.provider.getBalance(await deployer.getAddress());
+  if (balance < missing) {
+    throw new Error(
+      `The deployer holds ${ethers.formatEther(balance)} ETH but the reserve needs ${ethers.formatEther(missing)} ETH more. ` +
+        "Fund the deployer and run this again.",
+    );
+  }
+
+  console.log(`Depositing ${ethers.formatEther(missing)} ETH at the proxy...`);
+  const tx = await proxy.depositTo(vault, { value: missing });
+  await tx.wait();
+  console.log(`  proxy.reserves[vault] = ${ethers.formatEther(await proxy.reserves(vault))} ETH`);
 }
 
 /// Registers the vault a previous deployment used, so the users can migrate

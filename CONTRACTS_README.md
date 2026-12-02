@@ -45,6 +45,47 @@ settler.sourceEscrow      = TrestleSuperBridgeEscrow (0xB8d1dE2A…)
 registry.bridgeCreditor   = TrestleSuperBridgeSettler(0xC878166B…)
 ```
 
+### The callback-fee reserve at the Reactive callback proxy
+
+The Reactive callback proxy charges its fee **after** the callback returns, and
+it takes that fee from a per-contract reserve held at the proxy — not from the
+callback target's own balance. The proxy is
+`0x476F44b11F5C942c58f4c8E3d0300E5710743585` on Base Sepolia
+(`REACTIVE_CALLBACK_PROXY_BASE_SEPOLIA` in `.env`).
+
+`contracts/src/TrestleMainVault.sol` therefore funds
+`CALLBACK_FEE_RESERVE = 0.005 ETH` at the proxy before every release and
+debits it from the requesting user's reserve, so the fee can never reach
+another user's money.
+
+**The live vault was deployed before that fix and is not being redeployed** —
+redeploying would orphan the 0.03 ETH another user still holds in the current
+vault, and that migration has to be signed by the user. The reserve was
+therefore funded once, directly at the proxy:
+
+| | |
+| --- | --- |
+| Initial funding | [`0xf7608ecb…f121a`](https://base-sepolia.blockscout.com/tx/0xf7608ecb1451356f9c3d207f36cfb9d77dcb22860fb0566ae2ef76fb461f121a) — `depositTo(address)` with 0.005 ETH |
+| Top-up back to the floor | [`0x7e87a40f…9cd3cb`](https://base-sepolia.blockscout.com/tx/0x7e87a40fb228ad0e5b49ed9f53f52ca0fc8b9363f716e41b2c92a7d5639cd3cb) — `depositTo(address)` with 0.0000029131212 ETH (the fee run 2's callback had already taken) |
+| `proxy.reserves(vault)` now | 0.005 ETH |
+
+`contracts/scripts/setup-superbridge.js` keeps that floor for any deployment —
+it reads `proxy.reserves(vault)` and tops it up to 0.005 ETH if it is short:
+
+```bash
+cd contracts
+set -a && . ./.env && set +a
+npx hardhat run scripts/setup-superbridge.js --network baseSepolia
+```
+
+The one consequence of the live vault predating the fix: the single callback
+that ran **before** the reserve was funded took its 0.000003273 ETH fee out of
+the vault's own ETH. The live vault is therefore 0.0000032732832 ETH short of
+the sum of the reserves it owes — a fixed, one-off residual of three
+millionths of an ether, not a live leak. A vault deployed from the current
+source has no such residual, and the tests assert
+`address(vault).balance == sum(balances[])` after every release and refund.
+
 ### Quick Demo (3‑day deadline — no API key needed)
 
 > The full buildathon submission — the addresses, the transaction hashes of a
@@ -117,6 +158,7 @@ has to be redeployed before the new code is used:
 | --- | --- | --- |
 | `TrestleMainVault` | `originChainId` is now a constructor argument (it was the hard-coded constant `ORIGIN_CHAIN_ID = 1301`) | The guard takes the origin chain id as a constructor argument too. A mismatch made **every** callback revert with `Invalid request ID` — a silent, total stop of the system that no test covered. |
 | `TrestleMainVault` | `setTopupBridge` can now be called **once only** | A re-pointable bridge let the owner route every user's reserve to a contract they controlled. |
+| `TrestleMainVault` | Funds a `CALLBACK_FEE_RESERVE` (0.005 ETH) at the Reactive callback proxy before every release, debited from the requesting user's reserve | The proxy charges its callback fee *after* the callback returns. Without a pre-funded reserve the fee came out of the vault's own ETH — i.e. out of the users' reserves behind it, without debiting anyone. The live vault is funded at the proxy instead (see above). |
 | `TrestleCCIPBridge` | `vault` is now **immutable** | Same reason: a re-pointable `onlyVault` gate let the owner drain users' reserves through the bridge. |
 | `TrestleCCIPBridge` | `setDestinationReceiver` can now be called **once only** | The receiver is deployed *after* the bridge (it pins the bridge's address), so the address cannot be a constructor argument — but it must never be re-pointed to a contract the owner controls. |
 | `TrestleCCIPReceiver` | `subAccountContract` is now **immutable** (`setSubAccountContract` is gone) | A re-pointable registry let the owner redirect every delivery's ETH to their own contract. |

@@ -284,6 +284,25 @@ settler was deployed for *this* registry, and it reports (instead of
 overwriting) when the vault or the registry already points at a different
 bridge or creditor.
 
+It also funds the **callback-fee reserve** at the Reactive callback proxy. The
+proxy charges its fee after the callback returns and takes it from a
+per-contract reserve held at the proxy, so a vault that does not pre-fund that
+reserve pays the fee out of its own ETH — out of the users' reserves behind it.
+`setup-superbridge.js` reads `proxy.reserves(vault)` and tops it up to
+`CALLBACK_FEE_RESERVE` (0.005 ETH) if it is short:
+
+```bash
+cd contracts
+set -a && . ./.env && set +a
+npx hardhat run scripts/setup-superbridge.js --network baseSepolia
+```
+
+The live vault was deployed before that source change, so its reserve is a
+one-off float at the proxy rather than a per-user debit — 0.005 ETH, funded in
+`0xf7608ecb1451356f9c3d207f36cfb9d77dcb22860fb0566ae2ef76fb461f121a` and
+topped back to the floor in
+`0x7e87a40fb228ad0e5b49ed9f53f52ca0fc8b9363f716e41b2c92a7d5639cd3cb`.
+
 The deployment scripts also verify that the target contract has code on the
 network they are talking to, which catches the "deployed on the wrong chain"
 mistake before it becomes an immutable that can never be patched.

@@ -60,8 +60,10 @@ another chain, and the callback lands in about a second.
 | 6 | Base Sepolia | The keeper reports the delivered amount to the escrow. Whatever the bridge did not deliver is refunded to the user's own reserve. | keeper |
 
 **The protocol contributes no capital.** Every wei that moves comes out of the
-user's reserve: the vault holds exactly the sum of the reserves it owes
-(`address(vault).balance == sum(balances[])` is asserted in the tests).
+user's reserve: the vault holds the sum of the reserves it owes, and the tests
+assert `address(vault).balance == sum(balances[])` after every release and
+refund. (The one live deployment predates a hardening that keeps this exact;
+see §3 for the 0.00000327 ETH residual it leaves behind and why.)
 
 ## 3. Deployed contracts
 
@@ -72,6 +74,7 @@ user's reserve: the vault holds exactly the sum of the reserves it owes
 | `TrestleReactiveGuard` | Lasna | `0x6A08C1eE8102B41935a758b5E3093b075113E615` | [reactscan](https://lasna.reactscan.net/address/0x6A08C1eE8102B41935a758b5E3093b075113E615) |
 | `TrestleMainVault` | Base Sepolia | `0x2B7d4Ad5507ac79Ddc818e16549Fb4877c63760a` | [blockscout](https://base-sepolia.blockscout.com/address/0x2B7d4Ad5507ac79Ddc818e16549Fb4877c63760a) |
 | `TrestleSuperBridgeEscrow` | Base Sepolia | `0xB8d1dE2A292eeB8d2aEF27D5294cD077F007e9c4` | [blockscout](https://base-sepolia.blockscout.com/address/0xB8d1dE2A292eeB8d2aEF27D5294cD077F007e9c4) |
+| Reactive callback proxy | Base Sepolia | `0x476F44b11F5C942c58f4c8E3d0300E5710743585` | [blockscout](https://base-sepolia.blockscout.com/address/0x476F44b11F5C942c58f4c8E3d0300E5710743585) |
 
 Wiring, all verified on-chain:
 
@@ -87,11 +90,46 @@ registry.bridgeCreditor    = settler
 guard.callbackRecipient    = vault
 ```
 
+### The callback-fee reserve, and why it is at the proxy
+
+The Reactive callback proxy charges its fee **after** the callback returns, and
+it takes that fee from a per-contract reserve held at the proxy — not from the
+callback target's own balance. The current vault source
+(`contracts/src/TrestleMainVault.sol`) therefore funds
+`CALLBACK_FEE_RESERVE = 0.005 ETH` at the proxy *before* every release and
+debits it from the requesting user's reserve.
+
+**The live vault was deployed before that fix**, and it is not being redeployed:
+redeploying would orphan the 0.03 ETH that another user still holds in the
+current vault, and that migration has to be signed by the user (§9). Instead the
+reserve was funded once, directly at the proxy:
+
+| | |
+|---|---|
+| Funding transaction | [`0xf7608ecb…f121a`](https://base-sepolia.blockscout.com/tx/0xf7608ecb1451356f9c3d207f36cfb9d77dcb22860fb0566ae2ef76fb461f121a) — `depositTo(address)` with 0.005 ETH |
+| `proxy.reserves(vault)` before | 0 |
+| `proxy.reserves(vault)` after run 2 | 0.0049970868788 ETH (run 2's callback fee, 0.0000029131212 ETH, was paid from it) |
+| Top-up back to the floor | [`0x7e87a40f…9cd3cb`](https://base-sepolia.blockscout.com/tx/0x7e87a40fb228ad0e5b49ed9f53f52ca0fc8b9363f716e41b2c92a7d5639cd3cb) — `depositTo(address)` with 0.0000029131212 ETH, run by `contracts/scripts/setup-superbridge.js` |
+
+`proxy.reserves(vault)` is now exactly **0.005 ETH**.
+
+So on the live deployment the callback fee is a **pre-funded float at the
+proxy**, not a per-user debit. The one consequence worth stating plainly: run 1
+happened before the reserve was funded, and its callback fee (0.000003273 ETH)
+came out of the vault's own ETH. The live vault is therefore
+0.0000032732832 ETH short of the sum of the reserves it owes
+(`address(vault).balance` 0.037206582757227138 ETH versus
+`balances[deployer] + balances[0xE28D…]` 0.037209856040427138 ETH) — a fixed,
+one-off residual of three millionths of an ether, not a live leak. A vault
+deployed from the current source has no such residual, and the tests assert
+`address(vault).balance == sum(balances[])` after every release and refund.
+
 ## 4. The full loop, transaction by transaction
 
-One real run, from the origin event to the callback and back. The request id
-is `0x0153afa647ebb56c73aff5132780c3a5485ae45ec090668b5dc90391b853b61f`
-(`keccak256(abi.encode(originChainId, subAccount, sequence))`).
+Two real runs, from the origin event to the callback and back. The request id
+is `keccak256(abi.encode(originChainId, subAccount, sequence))`.
+
+### Run 1 — request `0x0153afa6…3b61f` (top-up 0.001628337736321491 ETH)
 
 | # | Transaction | What it proves |
 |---|-------------|----------------|
@@ -104,16 +142,42 @@ is `0x0153afa647ebb56c73aff5132780c3a5485ae45ec090668b5dc90391b853b61f`
 | 7 | [`0x8759ee5a…263f4fa`](https://unichain-sepolia.blockscout.com/tx/0x8759ee5a09b1b42ba3df1228fc703cae764439668f0a4ab5e64d8b8b7263f4fa) — `settler.deliver` on Unichain Sepolia | The settler forwards exactly the ETH that arrived and the registry credits the user. |
 | 8 | [`0x146fdbf7…2f3523`](https://base-sepolia.blockscout.com/tx/0x146fdbf7119ecbf0a407c29f1c96e34082014bf831a5dbd7e2f0aedde42f3523) — `escrow.settle` on Base Sepolia | The keeper reports what was delivered. Nothing was short, so nothing is refunded. |
 
-**Result of the run above**
+**Result of run 1**
 
 | | Before | After |
 |---|---|---|
 | `registry.virtualBalances[user]` | 0.000371662263678509 ETH | **0.002 ETH** (the target) |
-| `vault.balances[user]` (the reserve) | 0.010369477154111843 ETH | 0.008724856040427138 ETH (top-up + 1 % buffer + callback-fee reserve) |
+| `vault.balances[user]` (the reserve) | 0.010369477154111843 ETH | 0.008724856040427138 ETH (top-up + 1 % buffer) |
 | `registry` ETH (backs the users' balances) | 0.020971662263678509 ETH | **0.0225 ETH** |
 
-The user's balance went back up to the target, and the protocol's own balance
-never moved: the top-up was paid for out of the user's reserve.
+### Run 2 — request `0xe22058e5…c339f` (top-up 0.0015 ETH)
+
+The second run is the one that is worth watching closely: it happened **after**
+the callback-fee reserve at the proxy was funded (see §3), so the vault's own
+ETH came out of the reserve and not out of a user's balance.
+
+| # | Transaction | What it proves |
+|---|-------------|----------------|
+| 1 | [`0x2580ebf3…b9a2a2`](https://unichain-sepolia.blockscout.com/tx/0x2580ebf3f31c8cdcd753efe3f7135d9b9a7b3860ad17d3d09f32760bc1b9a2a2) — `spend()` on Unichain Sepolia (20:42:27 UTC) | The origin event, one second after the reactive execution below. |
+| 2 | [`0x6dc08887…660662d`](https://lasna.reactscan.net/tx/0x6dc0888764568583d63a8edecbd1698265074570750cb5aeba304a0a9460662d) — the guard's reactive execution on Lasna (block 9722210) | **The reactive part again.** The calldata carries the origin spend hash `0x2580ebf3…`, so this execution provably belongs to this run. |
+| 3 | [`0x4531bd4c…12e4af`](https://base-sepolia.blockscout.com/tx/0x4531bd4c2fea10cb47ceefb8efb36a96cd327f6b5100cc98cc720dc13f12e4af) — `deliverCallback` on Base Sepolia (20:42:28 UTC) | **The callback.** It emits the escrow's `TopupEscrowed` and the vault's event, both carrying the run-2 request id. |
+| 4 | [`0x8bb30f18…caf5f`](https://base-sepolia.blockscout.com/tx/0x8bb30f1879f2f44f047cb0066de8b3c6bc06b4668fd381c6f898894670fcaf5f) — `escrow.claim` on Base Sepolia | The keeper claims the escrowed ETH. |
+| 5 | [`0x5238c642…4fdd35e`](https://unichain-sepolia.blockscout.com/tx/0x5238c642553005e81ae836404ed9618efba5c3d1b9369f51978f9e13a4fdd35e) — `settler.register` on Unichain Sepolia | The settler learns which user the delivery belongs to, **before** any ETH moves. |
+| 6 | [`0x9d37da33…e71882`](https://unichain-sepolia.blockscout.com/tx/0x9d37da33b72226b892b6096ff2976678d3f9c6ed66e19e53cd80483d41e71882) — plain ETH transfer on Unichain Sepolia | The ETH arrives with no calldata. This transfer stands in for Superbridge in the demo (see §7). |
+| 7 | [`0x8d08bd78…cdd5174`](https://unichain-sepolia.blockscout.com/tx/0x8d08bd789c623246b1f2431771d46ba0f1abe0c1bae4d5148232f97f0cdd5174) — `settler.deliver` on Unichain Sepolia | The settler forwards exactly the ETH that arrived and the registry credits the user. |
+| 8 | [`0xffbfa25c…ef1982`](https://base-sepolia.blockscout.com/tx/0xffbfa25cdd1287742c2b1922e12106db060e936d0d912787cf991a440aef1982) — `escrow.settle` on Base Sepolia | The keeper reports the delivered amount. The request ends in status `Settled` with 1.5e15 delivered. |
+
+**Result of run 2**
+
+| | Before | After |
+|---|---|---|
+| `registry.virtualBalances[user]` | 0.0005 ETH | **0.002 ETH** (the target) |
+| `vault.balances[user]` (the reserve) | 0.008724856040427138 ETH | 0.007209856040427138 ETH (top-up + 1 % buffer) |
+| `registry` ETH | 0.0225 ETH | **0.024 ETH** |
+
+In both runs the user's balance went back up to the target and the protocol's
+own balance only ever grew by the top-up it forwarded: the top-up was paid for
+out of the user's reserve.
 
 ## 5. Reproducing it
 
@@ -137,6 +201,16 @@ cd contracts && npm run keeper:superbridge:simulate
 `--simulate` completes the leg without calling the Superbridge API (see §7).
 With an API key in `contracts/.env`, `npm run keeper:superbridge -- --run`
 does the same thing against the real bridge.
+
+A fresh deployment also has to fund the callback-fee reserve at the Reactive
+callback proxy, otherwise the proxy takes its fee out of the vault's own ETH:
+
+```bash
+cast send $CALLBACK_PROXY "depositTo(address)" $VAULT --value 0.005ether \
+  --rpc-url https://sepolia.base.org --private-key "$PRIVATE_KEY"
+```
+
+`contracts/scripts/setup-superbridge.js` does this as part of the wiring.
 
 ## 6. Why this is safe
 
@@ -163,9 +237,11 @@ canonical `keccak256(abi.encode(originChainId, subAccount, sequence))` of the
 account it names. Anyone can call `requestTopUp` for *themselves* — there is
 no protocol owner in the loop.
 
-**The reserve is never overdrawn.** Every reserve the vault credits is backed
-by the vault's own ETH, and the tests assert
-`address(vault).balance == vault.balances[user]` after every refund.
+**The reserve is never overdrawn.** Every reserve the vault credits is backed by
+the vault's own ETH, and the tests assert
+`address(vault).balance == sum(balances[])` after every release and refund. On
+the live deployment the one exception is a fixed 0.00000327 ETH residual from
+the single callback that happened before the proxy reserve was funded (§3).
 
 ## 7. The Superbridge leg, honestly
 
@@ -232,9 +308,12 @@ auto-topup depends on is read from the chain.
 - The demo mode assumes the bridge succeeds. The real path handles partial
   deliveries and dead bridges; the demo mode does not.
 - The Reactive callback proxy charges a fee after the callback returns. The
-  vault pays it from a pre-funded reserve at the proxy
+  current vault source pays it from a per-release reserve at the proxy
   (`CALLBACK_FEE_RESERVE`), debited from the requesting user's reserve, so the
-  fee can never eat into another user's money.
+  fee can never eat into another user's money. The live vault predates that
+  source, so its reserve is a one-off 0.005 ETH float funded at the proxy
+  instead — enough for thousands of callbacks, but it is not per-user
+  accounting on the live deployment (§3).
 - The live registry was deployed before the latest hardening in
   `contracts/src/TrestleSubAccount.sol`; see "Redeploy required" in
   `CONTRACTS_README.md`.
