@@ -1,5 +1,6 @@
 import React from 'react';
 import { SubAccount } from '../hooks/useSubAccount';
+import { GuardRail } from '../guardrails';
 
 interface SubAccountCardProps {
   account: SubAccount;
@@ -12,10 +13,25 @@ interface SubAccountCardProps {
   onResume?: (account: SubAccount) => void;
   /** Opens the on-chain settings editor for this sub-account (self-service). */
   onEditSettings?: (account: SubAccount) => void;
+  /**
+   * What the guard would do with the next low-balance event, derived from
+   * the live on-chain subscription state. Absent when the guard could not be
+   * read — the card then says nothing rather than guessing.
+   */
+  guardRail?: GuardRail;
 }
 
 const short = (addr: string) =>
   addr ? `${addr.slice(0, 6)}...${addr.slice(-4)}` : '—';
+
+/** The colour of the strip for each guard-rail state. */
+const RAIL_STYLE: Record<GuardRail['kind'], string> = {
+  off: 'bg-gray-100 text-gray-600 border-gray-200',
+  'daily-limit': 'bg-amber-50 text-amber-800 border-amber-200',
+  cooldown: 'bg-amber-50 text-amber-800 border-amber-200',
+  waiting: 'bg-sky-50 text-sky-800 border-sky-200',
+  ready: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+};
 
 const SubAccountCard: React.FC<SubAccountCardProps> = ({
   account,
@@ -25,6 +41,7 @@ const SubAccountCard: React.FC<SubAccountCardProps> = ({
   onPause,
   onResume,
   onEditSettings,
+  guardRail,
 }) => {
   const formatBalance = (balance: string) => {
     const num = parseFloat(balance);
@@ -121,6 +138,25 @@ const SubAccountCard: React.FC<SubAccountCardProps> = ({
           <dd className="text-gray-700 font-medium">{account.totalSpentToday}</dd>
         </div>
       </dl>
+
+      {guardRail && (
+        <div
+          data-testid="guard-rail"
+          data-rail={guardRail.kind}
+          className={`mt-2 flex items-start justify-between gap-2 rounded-md border px-2 py-1.5 text-[11px] ${
+            RAIL_STYLE[guardRail.kind]
+          }`}
+        >
+          <span className="leading-tight">{guardRail.label}</span>
+          {'reason' in guardRail && guardRail.reason && (
+            <code
+              data-testid="guard-rail-reason"
+              className="shrink-0 rounded bg-white/60 px-1 py-0.5 font-mono text-[10px] opacity-80"
+            >
+              {guardRail.reason}
+            </code>
+          )}        </div>
+      )}
     </div>
   );
 };

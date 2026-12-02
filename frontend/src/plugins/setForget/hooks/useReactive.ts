@@ -1,6 +1,20 @@
 import { useState, useCallback, useEffect } from 'react';
 import { pluginApi } from '../../../lib/plugin';
 
+/** The live subscription state on the guard, as the worker reports it. */
+export interface ReactiveOnChainState {
+  isActive: boolean;
+  /** The per-user cooldown in seconds. 0 means the guard's 300 s default. */
+  cooldown: number;
+  maxDailyRefills: number;
+  dailyRefillCount: number;
+  /** The day (`timestamp / 86400`) the refills in `dailyRefillCount` belong to. */
+  lastRefillDay: number;
+  lastCooldownAt: number;
+  lastEventHash: string;
+  createdAt: number;
+}
+
 export interface ReactiveSubscription {
   id: number;
   subAccountAddress: string;
@@ -8,6 +22,8 @@ export interface ReactiveSubscription {
   callbackUrl: string;
   isActive: boolean;
   createdAt: number;
+  /** The live on-chain state, when the guard could be read. */
+  onChain?: ReactiveOnChainState;
 }
 
 export interface ReactiveStatus {
@@ -30,6 +46,40 @@ const EMPTY_STATUS: ReactiveStatus = {
   isConnected: false,
 };
 
+/**
+ * Normalise one subscription from the worker.
+ *
+ * The on-chain block is optional: it is absent when the worker could not
+ * read the guard (the Lasna RPC was unreachable), and the UI must not treat
+ * that as "the automation is off". The numbers are coerced because the
+ * worker sends them as JSON numbers, but a proxy in between is free to turn
+ * them into strings.
+ */
+const normalizeSubscription = (raw: any): ReactiveSubscription => {
+  const onChain = raw?.onChain;
+
+  return {
+    id: Number(raw?.id ?? 0),
+    subAccountAddress: String(raw?.subAccountAddress ?? ''),
+    lasnaTopic: String(raw?.lasnaTopic ?? ''),
+    callbackUrl: String(raw?.callbackUrl ?? ''),
+    isActive: Boolean(raw?.isActive ?? false),
+    createdAt: Number(raw?.createdAt ?? 0),
+    onChain: onChain
+      ? {
+          isActive: Boolean(onChain.isActive),
+          cooldown: Number(onChain.cooldown ?? 0),
+          maxDailyRefills: Number(onChain.maxDailyRefills ?? 0),
+          dailyRefillCount: Number(onChain.dailyRefillCount ?? 0),
+          lastRefillDay: Number(onChain.lastRefillDay ?? 0),
+          lastCooldownAt: Number(onChain.lastCooldownAt ?? 0),
+          lastEventHash: String(onChain.lastEventHash ?? ''),
+          createdAt: Number(onChain.createdAt ?? 0),
+        }
+      : undefined,
+  };
+};
+
 export const useReactive = () => {
   const [status, setStatus] = useState<ReactiveStatus>(EMPTY_STATUS);
   const [isLoading, setIsLoading] = useState(false);
@@ -44,7 +94,9 @@ export const useReactive = () => {
       lastError: response?.lastError ?? undefined,
       guardAddress: response?.guardAddress,
       onChainSubscriptionCount: response?.onChainSubscriptionCount,
-      subscriptions: Array.isArray(response?.subscriptions) ? response.subscriptions : [],
+      subscriptions: Array.isArray(response?.subscriptions)
+        ? response.subscriptions.map(normalizeSubscription)
+        : [],
     };
     setStatus(merged);
     return merged;

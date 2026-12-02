@@ -8,6 +8,7 @@ import {
 } from './hooks/useSubAccount';
 import { useReactive } from './hooks/useReactive';
 import { useOnchain, EMPTY_ONCHAIN_STATE, OnchainState } from './hooks/useOnchain';
+import { guardRail as computeGuardRail } from './guardrails';
 import SubAccountCard from './components/SubAccountCard';
 import { ConfigurationPanel } from '../../components/plugins/ConfigurationPanel';
 import { ConfigurationManager } from '../../components/plugins/ConfigurationManager';
@@ -79,6 +80,30 @@ const SetForgetPlugin: React.FC = () => {
     deleteSubAccount,
   } = useSubAccount();
   const { status: reactiveStatus, setupSubscription, subscribeToEvents } = useReactive();
+
+  // The guard-rail strip counts the cooldown down in seconds, so the plugin
+  // needs a clock that ticks. The worker's status is re-read every 30 s; this
+  // only keeps the countdown honest in between.
+  const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // What the guard would do with the next low-balance event for one
+  // sub-account, derived from the live on-chain subscription state. It is
+  // absent when the worker could not read the guard — the card then says
+  // nothing rather than guessing at a reason.
+  const railFor = useCallback(
+    (address: string) => {
+      const subscription = reactiveStatus.subscriptions?.find(
+        s => s.subAccountAddress.toLowerCase() === address.toLowerCase(),
+      );
+      if (!subscription?.onChain) return undefined;
+      return computeGuardRail(subscription.onChain, now);
+    },
+    [reactiveStatus.subscriptions, now],
+  );
   const {
     createSubAccount: createSubAccountOnchain,
     depositReserve,
@@ -898,6 +923,7 @@ const SetForgetPlugin: React.FC = () => {
                       onPause={handlePause}
                       onResume={handleResume}
                       onEditSettings={handleEditSettings}
+                      guardRail={railFor(account.address)}
                     />
                   );
                 })}

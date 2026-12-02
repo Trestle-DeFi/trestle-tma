@@ -216,3 +216,96 @@ describe('useReactive — applyStatus merges', () => {
     expect(result.current.status.isConnected).toBe(false);
   });
 });
+
+describe('useReactive — the live on-chain block', () => {
+  const baseSubscription = {
+    id: 1,
+    subAccountAddress: '0xabc',
+    lasnaTopic: 'topic1',
+    callbackUrl: 'http://cb',
+    isActive: true,
+    createdAt: 1000,
+  };
+
+  it('passes the guard state through, with the cooldown intact', async () => {
+    // The cooldown is the field the guard-rail view needs: without it the UI
+    // can say that a cooldown exists but not how long is left.
+    mockPluginApi.mockResolvedValue({
+      ...sampleStatus,
+      subscriptions: [
+        {
+          ...baseSubscription,
+          onChain: {
+            isActive: true,
+            cooldown: 300,
+            maxDailyRefills: 10,
+            dailyRefillCount: 3,
+            lastRefillDay: 20789,
+            lastCooldownAt: 1796206891,
+            lastEventHash: '0x' + 'ab'.repeat(32),
+            createdAt: 1795895606,
+          },
+        },
+      ],
+    });
+
+    const { result } = renderHook(() => useReactive());
+
+    await act(async () => {
+      await result.current.getReactiveStatus();
+    });
+
+    expect(result.current.status.subscriptions?.[0]?.onChain?.cooldown).toBe(300);
+    expect(result.current.status.subscriptions?.[0]?.onChain?.dailyRefillCount).toBe(3);
+    expect(result.current.status.subscriptions?.[0]?.onChain?.lastRefillDay).toBe(20789);
+  });
+
+  it('coerces the numbers a proxy may have turned into strings', async () => {
+    mockPluginApi.mockResolvedValue({
+      ...sampleStatus,
+      subscriptions: [
+        {
+          ...baseSubscription,
+          onChain: {
+            isActive: true,
+            cooldown: '300',
+            maxDailyRefills: '10',
+            dailyRefillCount: '3',
+            lastRefillDay: '20789',
+            lastCooldownAt: '1796206891',
+            lastEventHash: '0x' + 'ab'.repeat(32),
+            createdAt: '1795895606',
+          },
+        },
+      ],
+    });
+
+    const { result } = renderHook(() => useReactive());
+
+    await act(async () => {
+      await result.current.getReactiveStatus();
+    });
+
+    const onChain = result.current.status.subscriptions?.[0]?.onChain;
+    expect(onChain?.cooldown).toBe(300);
+    expect(onChain?.maxDailyRefills).toBe(10);
+    expect(typeof onChain?.lastCooldownAt).toBe('number');
+  });
+
+  it('leaves the block undefined when the guard could not be read', async () => {
+    // The worker omits `onChain` when the Lasna RPC is unreachable. The UI
+    // must not read that as "the automation is off".
+    mockPluginApi.mockResolvedValue({
+      ...sampleStatus,
+      subscriptions: [{ ...baseSubscription }],
+    });
+
+    const { result } = renderHook(() => useReactive());
+
+    await act(async () => {
+      await result.current.getReactiveStatus();
+    });
+
+    expect(result.current.status.subscriptions?.[0]?.onChain).toBeUndefined();
+  });
+});
