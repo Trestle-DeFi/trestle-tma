@@ -90,6 +90,46 @@ registry.bridgeCreditor    = settler
 guard.callbackRecipient    = vault
 ```
 
+### Source verification
+
+Every contract that carries user money is source-verified on the explorer of
+the chain it lives on, with the compiler the deployment used
+(`solc 0.8.37+commit.f401782d`, optimizer 200, `viaIR`, cancun).
+
+| Contract | Chain | Verification | Proof |
+|----------|-------|--------------|-------|
+| `TrestleSubAccount` (registry) | Unichain Sepolia | [Blockscout](https://unichain-sepolia.blockscout.com/address/0x5c6F85EdcCC12E4B0c096bd002fD27699B7Ae740) — fully verified · [Sourcify](https://repo.sourcify.dev/contracts/full_match/1301/0x5c6F85EdcCC12E4B0c096bd002fD27699B7Ae740/) | **exact match** (creation + runtime) |
+| `TrestleSuperBridgeSettler` | Unichain Sepolia | [Blockscout](https://unichain-sepolia.blockscout.com/address/0xC878166Bc446cb6Db91Dc55e9CcD1405834bc06B) — fully verified · [Sourcify](https://repo.sourcify.dev/contracts/full_match/1301/0xC878166Bc446cb6Db91Dc55e9CcD1405834bc06B/) | **exact match** (creation + runtime) |
+| `TrestleMainVault` | Base Sepolia | [Blockscout](https://base-sepolia.blockscout.com/address/0x2B7d4Ad5507ac79Ddc818e16549Fb4877c63760a) — fully verified · [Sourcify](https://repo.sourcify.dev/contracts/full_match/84532/0x2B7d4Ad5507ac79Ddc818e16549Fb4877c63760a/) | **exact match** (creation + runtime) |
+| `TrestleSuperBridgeEscrow` | Base Sepolia | [Blockscout](https://base-sepolia.blockscout.com/address/0xB8d1dE2A292eeB8d2aEF27D5294cD077F007e9c4) — fully verified · [Sourcify](https://repo.sourcify.dev/contracts/full_match/84532/0xB8d1dE2A292eeB8d2aEF27D5294cD077F007e9c4/) | **exact match** (creation + runtime) |
+| `TrestleReactiveGuard` | Lasna | [Reactscan](https://lasna.reactscan.net/address/0x6A08C1eE8102B41935a758b5E3093b075113E615) (renders Sourcify) · [Sourcify](https://repo.sourcify.dev/contracts/partial_match/5318007/0x6A08C1eE8102B41935a758b5E3093b075113E615/) | **runtime match** — the compiled bytecode is identical apart from the metadata hash (see below) |
+
+The exact standard-JSON inputs that reproduce the deployed contracts are
+committed in the repository, so the verification is reproducible rather than a
+claim:
+
+- `contracts/standard-json-TrestleMainVault.deployed.json`
+- `contracts/standard-json-TrestleSuperBridgeEscrow.deployed.json`
+- `contracts/standard-json-TrestleReactiveGuard.deployed.json`
+- `contracts/verification/TrestleMainVault.deployed.sol` — the vault's exact
+  deployed source
+- `contracts/verification/TrestleReactiveGuard.reconstructed.sol` — the
+  guard's reconstructed source
+- `contracts/verification/README.md` — how to re-run the verification
+
+**The guard is one step short of an exact match, and it is worth being precise
+about why.** The live guard was deployed from a working tree that was never
+committed, so its source text is not recoverable — comments and whitespace
+differ from any file in the repository, and those differences change the
+metadata hash even though they do not change a single byte of the compiled
+code. The reconstruction compiles to a runtime bytecode with **zero** differing
+bytes outside the immutable slots and the metadata block, so Sourcify reports a
+runtime match. The reconstruction is commit `855f088`'s guard plus the two
+changes the deployment actually made: the callback payload is built with
+`abi.encodeWithSignature` (the Reactive callback proxy prepends a 4-byte
+selector, so a plain `abi.encode` would decode to the wrong values) and
+`CALLBACK_GAS_LIMIT` is 1 500 000 rather than 250 000.
+
 ### The callback-fee reserve, and why it is at the proxy
 
 The Reactive callback proxy charges its fee **after** the callback returns, and

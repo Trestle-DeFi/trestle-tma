@@ -313,17 +313,40 @@ others alone, and that it names that vault exactly. The full answer is in
 
 ### Explorer verification
 
-All five deployed contracts are source‑verified. The attached sources are byte‑identical
-to the files in `contracts/src/` and compile with `solc 0.8.37+commit.f401782d`
-(`evmVersion cancun`, optimizer on with `runs: 200`, `viaIR: true`).
+Every contract that holds user money is source‑verified on the explorer of the
+chain it lives on, with the compiler the deployment used
+(`solc 0.8.37+commit.f401782d`, `evmVersion cancun`, optimizer on with
+`runs: 200`, `viaIR: true`).
+
+**The live Superbridge path** — the vault, the escrow and the settler:
+
+| Contract | Chain | Explorer | Proof |
+| --- | --- | --- | --- |
+| `TrestleMainVault` | Base Sepolia | [base‑sepolia.blockscout.com](https://base-sepolia.blockscout.com/address/0x2B7d4Ad5507ac79Ddc818e16549Fb4877c63760a#code) · [Sourcify](https://repo.sourcify.dev/contracts/full_match/84532/0x2B7d4Ad5507ac79Ddc818e16549Fb4877c63760a/) | Fully verified · **exact match** (creation + runtime) |
+| `TrestleSuperBridgeEscrow` | Base Sepolia | [base‑sepolia.blockscout.com](https://base-sepolia.blockscout.com/address/0xB8d1dE2A292eeB8d2aEF27D5294cD077F007e9c4#code) · [Sourcify](https://repo.sourcify.dev/contracts/full_match/84532/0xB8d1dE2A292eeB8d2aEF27D5294cD077F007e9c4/) | Fully verified · **exact match** (creation + runtime) |
+| `TrestleSuperBridgeSettler` | Unichain Sepolia | [unichain-sepolia.blockscout.com](https://unichain-sepolia.blockscout.com/address/0xC878166Bc446cb6Db91Dc55e9CcD1405834bc06B#code) · [Sourcify](https://repo.sourcify.dev/contracts/full_match/1301/0xC878166Bc446cb6Db91Dc55e9CcD1405834bc06B/) | Fully verified · **exact match** (creation + runtime) |
+| `TrestleReactiveGuard` | Lasna Testnet | [lasna.reactscan.net](https://lasna.reactscan.net/address/0x6A08C1eE8102B41935a758b5E3093b075113E615) (renders Sourcify) · [Sourcify](https://repo.sourcify.dev/contracts/partial_match/5318007/0x6A08C1eE8102B41935a758b5E3093b075113E615/) | **Runtime match** — identical bytecode apart from the metadata hash (see below) |
+| `TrestleSubAccount` | Unichain Sepolia | [unichain-sepolia.blockscout.com](https://unichain-sepolia.blockscout.com/address/0x5c6F85EdcCC12E4B0c096bd002fD27699B7Ae740#code) · [Sourcify](https://repo.sourcify.dev/contracts/full_match/1301/0x5c6F85EdcCC12E4B0c096bd002fD27699B7Ae740/) | Fully verified · **exact match** |
+
+The exact standard‑JSON inputs that reproduce the deployed contracts are
+committed, so the verification is reproducible rather than a claim:
+
+- `contracts/standard-json-TrestleMainVault.deployed.json`
+- `contracts/standard-json-TrestleSuperBridgeEscrow.deployed.json`
+- `contracts/standard-json-TrestleReactiveGuard.deployed.json`
+- `contracts/verification/TrestleMainVault.deployed.sol` — the vault's exact
+  deployed source
+- `contracts/verification/TrestleReactiveGuard.reconstructed.sol` — the
+  guard's reconstructed source
+- `contracts/verification/README.md` — how to re‑run the verification
+
+**The previous (CCIP) path**, left in place and still verified:
 
 | Contract | Chain | Explorer | Verified source |
 | --- | --- | --- | --- |
-| `TrestleMainVault` | Base Sepolia | [sepolia.basescan.org](https://sepolia.basescan.org/address/0x33F04DEa7F26a7Ef5FEE9dBDbA8751CEC60bB213#code) | Standard‑JSON input |
+| `TrestleMainVault` (previous) | Base Sepolia | [sepolia.basescan.org](https://sepolia.basescan.org/address/0x33F04DEa7F26a7Ef5FEE9dBDbA8751CEC60bB213#code) | Standard‑JSON input |
 | `TrestleCCIPBridge` | Base Sepolia | [sepolia.basescan.org](https://sepolia.basescan.org/address/0x92011256eB929Ee92c501c67d461B505aB8edaFC#code) | Standard‑JSON input |
-| `TrestleSubAccount` | Unichain Sepolia | [unichain-sepolia.blockscout.com](https://unichain-sepolia.blockscout.com/address/0x5c6F85EdcCC12E4B0c096bd002fD27699B7Ae740#code) · [Sourcify](https://repo.sourcify.dev/contracts/full_match/1301/0x5c6F85EdcCC12E4B0c096bd002fD27699B7Ae740/) | Flattened source + exact match |
 | `TrestleCCIPReceiver` | Unichain Sepolia | [unichain-sepolia.blockscout.com](https://unichain-sepolia.blockscout.com/address/0x77AF524aBE0B72D4033A1cDdA59FaCCc6E6318FE#code) · [Sourcify](https://repo.sourcify.dev/contracts/full_match/1301/0x77AF524aBE0B72D4033A1cDdA59FaCCc6E6318FE/) | Flattened source + exact match |
-| `TrestleReactiveGuard` | Lasna Testnet | [lasna.reactscan.net](https://lasna.reactscan.net/address/0x6A08C1eE8102B41935a758b5E3093b075113E615) · [Sourcify](https://repo.sourcify.dev/contracts/full_match/5318007/0x6A08C1eE8102B41935a758b5E3093b075113E615/) | Exact match (Reactscan serves Sourcify) |
 
 Notes:
 - Base Sepolia uses the **Etherscan V2 unified API** (`https://api.etherscan.io/v2/api?chainid=84532`).
@@ -335,6 +358,18 @@ Notes:
   from Sourcify (chain id `5318007`), so the guard is published there. `scripts/verify-all.js`
   calls the Sourcify v2 endpoint (`POST /v2/verify/{chainId}/{address}`) directly — the same API
   Hardhat 3's `hardhat-verify` plugin uses — and reports the `exact_match` proof.
+- **Why the guard is a runtime match and not an exact one.** The live guard was
+  deployed from a working tree that was never committed, so its source text is
+  not recoverable: comments and whitespace differ from every file in the
+  repository, and those differences change the metadata hash even though they
+  change no byte of the compiled code. The reconstruction in
+  `contracts/standard-json-TrestleReactiveGuard.deployed.json` compiles to a
+  runtime bytecode with **zero** differing bytes outside the immutable slots
+  and the metadata block. It is commit `855f088`'s guard plus the two changes
+  the deployment actually made: the callback payload is built with
+  `abi.encodeWithSignature` (the Reactive callback proxy prepends a 4‑byte
+  selector, so a plain `abi.encode` would decode to the wrong values) and
+  `CALLBACK_GAS_LIMIT` is 1 500 000 rather than 250 000.
 
 ## Zero‑Protocol‑Capital Self‑Service
 
