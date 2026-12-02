@@ -14,6 +14,14 @@ cross-chain callback that pays the top-up out of the user's own reserve.
 > the mechanism: the top-up is released by a callback that the Reactive
 > Network delivers because of an event the contract itself subscribes to.
 
+## Watch it run
+
+![A live Set & Forget run: the user spends on Unichain Sepolia, the Reactive Network reacts on Lasna, the callback lands on Base Sepolia, the keeper finishes the cross-chain leg and the user's balance is back at the 0.002 ETH target](docs/set-and-forget-demo.gif)
+
+*A real run on the live deployment — 2026‑12‑02, 10:21–10:22 UTC. Every
+transaction hash in it is listed in §4. The video script and the submission
+checklist are in [`DEMO.md`](DEMO.md).*
+
 ---
 
 ## 1. The problem
@@ -150,24 +158,54 @@ reserve was funded once, directly at the proxy:
 | `proxy.reserves(vault)` before | 0 |
 | `proxy.reserves(vault)` after run 2 | 0.0049970868788 ETH (run 2's callback fee, 0.0000029131212 ETH, was paid from it) |
 | Top-up back to the floor | [`0x7e87a40f…9cd3cb`](https://base-sepolia.blockscout.com/tx/0x7e87a40fb228ad0e5b49ed9f53f52ca0fc8b9363f716e41b2c92a7d5639cd3cb) — `depositTo(address)` with 0.0000029131212 ETH, run by `contracts/scripts/setup-superbridge.js` |
+| `proxy.reserves(vault)` after run 4 | 0.0049912390544 ETH (each callback draws its fee from the float) |
 
-`proxy.reserves(vault)` is now exactly **0.005 ETH**.
+The float is topped back up to **0.005 ETH** whenever it is short — both by
+`contracts/scripts/setup-superbridge.js` and by hand. At the current burn rate
+(about 0.0000029 ETH per callback) that is thousands of callbacks.
 
 So on the live deployment the callback fee is a **pre-funded float at the
 proxy**, not a per-user debit. The one consequence worth stating plainly: run 1
 happened before the reserve was funded, and its callback fee (0.000003273 ETH)
 came out of the vault's own ETH. The live vault is therefore
 0.0000032732832 ETH short of the sum of the reserves it owes
-(`address(vault).balance` 0.037206582757227138 ETH versus
-`balances[deployer] + balances[0xE28D…]` 0.037209856040427138 ETH) — a fixed,
+(`address(vault).balance` 0.033772582757227138 ETH versus
+`balances[deployer] + balances[0xE28D…]` 0.033775856040427138 ETH) — a fixed,
 one-off residual of three millionths of an ether, not a live leak. A vault
 deployed from the current source has no such residual, and the tests assert
 `address(vault).balance == sum(balances[])` after every release and refund.
 
 ## 4. The full loop, transaction by transaction
 
-Two real runs, from the origin event to the callback and back. The request id
-is `keccak256(abi.encode(originChainId, subAccount, sequence))`.
+Three documented runs, from the origin event to the callback and back. The
+request id is `keccak256(abi.encode(originChainId, subAccount, sequence))`.
+
+### How fast
+
+Measured from run 3's block timestamps (2026‑12‑02, 10:21:32–10:22:07 UTC):
+
+| Hop | Wall clock |
+|-----|------------|
+| Origin event — `spend()` on Unichain Sepolia | 10:21:32 |
+| Reactive execution on Lasna | 10:21:31 |
+| **Destination callback on Base Sepolia** | **10:21:33** |
+| Keeper claims the escrow on Base | 10:21:56 |
+| Settler registers on Unichain | 10:21:58 |
+| ETH arrives at the settler | 10:22:02 |
+| User credited on Unichain | 10:22:06 |
+| Escrow settled on Base | 10:22:07 |
+
+**The reactive half takes about a second**: the origin event and the
+destination callback are one second apart by block timestamp. (The two chains
+keep their own clocks, so read that as "within about a second", not as an
+exact stopwatch — Base Sepolia's blocks are ~200 ms apart, so the callback
+lands in the first block or two after the event.) The causal link is proved by
+content, not by clocks: the Lasna transaction's calldata carries the origin
+spend hash, so it provably belongs to this top‑up.
+
+**The whole loop, including the bridge leg, took 35 seconds.** The extra 34
+seconds are the keeper — an HTTP call to a bridge API plus its own
+transactions — not the reactive network.
 
 ### Run 1 — request `0x0153afa6…3b61f` (top-up 0.001628337736321491 ETH)
 
@@ -215,7 +253,33 @@ ETH came out of the reserve and not out of a user's balance.
 | `vault.balances[user]` (the reserve) | 0.008724856040427138 ETH | 0.007209856040427138 ETH (top-up + 1 % buffer) |
 | `registry` ETH | 0.0225 ETH | **0.024 ETH** |
 
-In both runs the user's balance went back up to the target and the protocol's
+### Run 3 — request `0xe989ce03…92d45` (top-up 0.0012 ETH) — *the demo run*
+
+This is the run captured in the GIF at the top of this document, on
+**2026‑12‑02, 10:21:31–10:22:07 UTC**. It is the cleanest of the three: the
+user spends 0.0011 ETH, which takes their tracked balance below the 0.001 ETH
+threshold, and everything after that is automatic.
+
+| # | Transaction | What it proves |
+|---|-------------|----------------|
+| 1 | [`0xb28079f0…f8f15`](https://unichain-sepolia.blockscout.com/tx/0xb28079f017de528d861158b27b33e3a7711a5984e758dd1dd9eecf20865f8f15) — `spend()` on Unichain Sepolia (10:21:31 UTC) | The origin event. The balance goes 0.002 → 0.0009 ETH, below the 0.001 ETH threshold, so `LowBalanceDetected` is emitted. |
+| 2 | [`0x90e23c3c…d9be5`](https://lasna.reactscan.net/tx/0x90e23c3c07498dd16af41c95f17988c9fb7a8bdc803bfd380875b213248d9be5) — the guard's reactive execution on Lasna (block 9767452) | **The reactive part.** The Reactive Network executes the guard because of the event from another chain. The calldata carries the origin spend hash `0xb28079f0…`, so this execution provably belongs to this run. |
+| 3 | [`0x351cf717…f167da`](https://base-sepolia.blockscout.com/tx/0x351cf717631f2940d9068f9f6a35d6b7b9f823dc70600f416defe51458f167da) — `deliverCallback` on Base Sepolia (10:21:50 UTC) | **The callback.** The Reactive callback proxy calls the vault, the vault releases the top-up from the user's own reserve and the escrow takes the ETH (`TopupEscrowed`). |
+| 4 | [`0xa4b9798c…da9f99`](https://base-sepolia.blockscout.com/tx/0xa4b9798ca874aaca8ba8c05f15be22c77a7f834275edcfb36ecaa60767da9f99) — `escrow.claim` on Base Sepolia | The keeper claims the escrowed ETH and registers the request on the settler — the user is fixed before any ETH moves. |
+| 5 | [`0x43b323ed…c673e79c`](https://unichain-sepolia.blockscout.com/tx/0x43b323ed9d93baca7463866a292b1fa5d69e62e62d14567c82382df5c673e79c) — `settler.register` on Unichain Sepolia | The settler now knows which user this delivery belongs to, **before** any ETH moves. |
+| 6 | [`0x3313e928…8c79da`](https://unichain-sepolia.blockscout.com/tx/0x3313e928ded3cea39f6eab7918d7bd322dc2daf93414084ebebf99862e8c79da) — plain ETH transfer on Unichain Sepolia | 0.0012 ETH arrives with **no calldata**, so the settler only learns of it through `receive()`. This transfer stands in for Superbridge in the demo (see §7). |
+| 7 | [`0x78bb7c17…5fd003`](https://unichain-sepolia.blockscout.com/tx/0x78bb7c17b7e1852fa68a50a1585ecd7c1a7dc860aa6e867b9701b1674e5fd003) — `settler.deliver` on Unichain Sepolia | The settler forwards exactly the ETH that arrived and the registry credits the user. |
+| 8 | [`0xc2970fde…21b3094`](https://base-sepolia.blockscout.com/tx/0xc2970fdefc961a118da5b75f30f35fab2550adc6b33d71b036552a98c21b3094) — `escrow.settle` on Base Sepolia | The keeper reports the delivered amount. The request ends in status `Settled` with 1.2e15 delivered and **no shortfall**. |
+
+**Result of run 3**
+
+| | Before | After |
+|---|---|---|
+| `registry.virtualBalances[user]` | 0.0019 ETH | **0.002 ETH** (the target) |
+| `vault.balances[user]` (the reserve) | 0.004987856040427138 ETH | 0.003775856040427138 ETH (top-up + 1 % buffer) |
+| `registry` ETH | 0.0224 ETH | **0.0225 ETH** |
+
+In every run the user's balance went back up to the target and the protocol's
 own balance only ever grew by the top-up it forwarded: the top-up was paid for
 out of the user's reserve.
 

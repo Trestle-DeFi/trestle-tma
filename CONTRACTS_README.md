@@ -67,7 +67,7 @@ therefore funded once, directly at the proxy:
 | --- | --- |
 | Initial funding | [`0xf7608ecb…f121a`](https://base-sepolia.blockscout.com/tx/0xf7608ecb1451356f9c3d207f36cfb9d77dcb22860fb0566ae2ef76fb461f121a) — `depositTo(address)` with 0.005 ETH |
 | Top-up back to the floor | [`0x7e87a40f…9cd3cb`](https://base-sepolia.blockscout.com/tx/0x7e87a40fb228ad0e5b49ed9f53f52ca0fc8b9363f716e41b2c92a7d5639cd3cb) — `depositTo(address)` with 0.0000029131212 ETH (the fee run 2's callback had already taken) |
-| `proxy.reserves(vault)` now | 0.005 ETH |
+| `proxy.reserves(vault)` now | 0.0049912390544 ETH — each callback draws its fee from the float, and the floor is 0.005 ETH |
 
 `contracts/scripts/setup-superbridge.js` keeps that floor for any deployment —
 it reads `proxy.reserves(vault)` and tops it up to 0.005 ETH if it is short:
