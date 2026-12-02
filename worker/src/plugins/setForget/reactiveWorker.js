@@ -169,6 +169,28 @@ export async function readOnChainSubscription(env, subAccountAddress) {
 }
 
 /**
+ * The on-chain subscription state the UI needs to explain *why* a top-up was
+ * or was not triggered.
+ *
+ * `cooldown` is the per-user value the user chose on-chain. It has to travel
+ * with the rest of the state: without it the UI can say that a cooldown
+ * exists but not how long is left, which is the one thing a user asking
+ * "why did nothing happen?" actually wants to know.
+ */
+export function onChainState(chain) {
+  return {
+    isActive: chain.isActive,
+    cooldown: chain.cooldown,
+    maxDailyRefills: chain.maxDailyRefills,
+    dailyRefillCount: chain.dailyRefillCount,
+    lastRefillDay: chain.lastRefillDay,
+    lastCooldownAt: chain.lastCooldownAt,
+    lastEventHash: chain.lastEventHash,
+    createdAt: chain.createdAt,
+  };
+}
+
+/**
  * Read the protocol-wide cap on daily refills from the guard.
  *
  * Every contract in the path enforces its own limit, so the effective bound
@@ -317,15 +339,7 @@ export async function getReactiveStatus(db, env = {}, address = null) {
           ...sub,
           isActive: chain.isActive,
           config: userConfig,
-          onChain: {
-            isActive: chain.isActive,
-            maxDailyRefills: chain.maxDailyRefills,
-            dailyRefillCount: chain.dailyRefillCount,
-            lastRefillDay: chain.lastRefillDay,
-            lastCooldownAt: chain.lastCooldownAt,
-            lastEventHash: chain.lastEventHash,
-            createdAt: chain.createdAt,
-          },
+          onChain: onChainState(chain),
         };
       } catch {
         return { ...sub, config: userConfig };
