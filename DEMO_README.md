@@ -191,6 +191,15 @@ cd ../worker   && npm test                    # 19 tests
 the **live deployment** above, so the addresses in this document are not
 claims — they are checked on every test run.
 
+**Dependency security:** `npm audit` reports **0 vulnerabilities** in
+`contracts/`, `frontend/` and `worker/`. Two transitive advisories that were
+open on the default branch — `ws`
+([GHSA‑37g9‑w4hg‑h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr))
+and `zod`
+([GHSA‑mrhx‑c7xc‑m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5)) —
+are fixed by pinning the patched releases with npm overrides, because none of
+the upstream packages has a release that carries the fix.
+
 ---
 
 ## 7. Where to look next

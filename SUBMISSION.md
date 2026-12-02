@@ -386,6 +386,15 @@ paths — a short delivery is refunded to the user's own reserve, a bridge that
 never starts is refunded in full, one user's shortfall never lands in another
 user's reserve, and the keeper cannot keep a shortfall.
 
+**Dependency security:** `npm audit` reports **0 vulnerabilities** in
+`contracts/`, `frontend/` and `worker/`. The two transitive advisories that
+were open on the default branch — `ws`
+([GHSA‑37g9‑w4hg‑h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr))
+and `zod`
+([GHSA‑mrhx‑c7xc‑m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5)) —
+are fixed by pinning the patched releases with npm overrides, because none of
+the upstream packages has a release that carries the fix.
+
 `contracts/test/TrestleSuperBridgeDeployment.t.sol` runs 11 fork tests against
 the **live deployment** above, so the addresses in this document are not
 claims — they are checked on every test run.
