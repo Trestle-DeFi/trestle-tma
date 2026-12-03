@@ -1,3 +1,29 @@
+# Dependencies
+node_modules/
+
+# Environment & secrets
+.env
+.env.local
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+
+# Build artifacts
+artifacts/
+cache/
+typechain-types/
+dist/
+.wrangler/
+*.tsbuildinfo
+
+# Logs
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
 # Compiler files
 cache/
 out/
