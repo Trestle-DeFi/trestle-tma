@@ -183,7 +183,7 @@ are handled by the real path and covered by the tests. See
 cd contracts
 forge test                      # 201 tests: escrow, settler, vault, migration, end-to-end, live-deployment fork tests
 node --test test/superbridge-keeper.test.js   # 25 tests: quote selection, activity parsing, chain checks
-cd ../frontend && npx vitest run             # 116 tests
+cd ../frontend && npx vitest run             # 143 tests
 cd ../worker   && npm test                    # 19 tests
 ```
 
