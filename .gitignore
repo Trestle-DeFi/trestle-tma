@@ -20,6 +20,9 @@ dist/
 # Logs
 *.log
 
+# State files
+.superbridge-keeper-state.json
+
 # OS
 .DS_Store
 Thumbs.db
